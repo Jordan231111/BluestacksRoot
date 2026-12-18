@@ -86,10 +86,13 @@ try{
         $process=[Diagnostics.Process]::Start($info)
         try{
             $out=$process.StandardOutput.ReadToEndAsync();$err=$process.StandardError.ReadToEndAsync()
-            $process.StandardInput.WriteLine("8`r`nZ:\missing_bsr_fixture`r`n`r`n0");$process.StandardInput.Close()
+            $missingPath=Join-Path $folder 'missing_bsr_fixture'
+            $process.StandardInput.WriteLine("8`r`n$missingPath`r`n`r`n0");$process.StandardInput.Close()
             if(-not $process.WaitForExit(20000)){$process.Kill();throw 'Standalone failure fixture did not exit.'}
-            $menu=$out.GetAwaiter().GetResult()
-            Check ($process.ExitCode -ne 0 -and $menu -match 'not a BlueStacks install') 'exiting after a failed operation reports failure to the batch caller'
+            $menu=$out.GetAwaiter().GetResult();$errors=$err.GetAwaiter().GetResult()
+            $failedAsExpected=$process.ExitCode -ne 0 -and $menu -match 'not a BlueStacks install'
+            if(-not $failedAsExpected){Write-Host "Unexpected fixture exit=$($process.ExitCode); stderr=$errors; stdout=$menu"}
+            Check $failedAsExpected 'exiting after a failed operation reports failure to the batch caller'
         }finally{$process.Dispose()}
     }else{Write-Host '[SKIP] elevated batch bootstrap (embedded launcher was exercised without UAC)'}
 }catch{$fail++;Write-Host "[FAIL] $_";Write-Host $_.ScriptStackTrace}
