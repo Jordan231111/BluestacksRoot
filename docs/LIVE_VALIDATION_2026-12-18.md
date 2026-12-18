@@ -62,6 +62,11 @@ for the diagnostic's readable worker command. The native console suite passed 28
 The diagnostic suite passed 45 checks, including recovery after a transport reset, bounded failure,
 refusal to reconnect after endpoint ownership changes, and optional permission-denial handling.
 
+Hosted CI exposed a fixture input-encoding difference: .NET Framework's redirected-input writer
+prefixed the first menu choice with a UTF-8 BOM. Reproducing that encoding locally reproduced the
+failure. The fixture now supplies BOM-free input and restores the previous encoding; the same
+14 distribution checks pass with the problematic parent encoding. No runtime artifact changed.
+
 The copied-player equivalence suite operated on temporary copies and passed 24 checks. Its old/new
 scanner timing is not a measurement of the current Auto pipeline's speedup. The 110-second Android
 13 menu run is a single local measurement, not a cross-version performance claim.

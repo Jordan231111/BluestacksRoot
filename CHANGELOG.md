@@ -7,7 +7,7 @@ Player — from one file, fully automatically. Releases are grouped by the BlueS
 
 ## v23 — Instance ownership and live workflow validation · 2026-12-18
 
-- Fix cases where BlueStacks is running but its ADB connection cannot be found (#39/#41).
+- Fix cases where the tool cannot connect to a running BlueStacks instance (#39/#41).
 - Improve multiple-instance handling, recovery checks, error messages and troubleshooting logs.
 - Recover from temporary diagnostic connection drops. No antivirus exclusions are added.
 - Test the full install, restart, unroot and recovery workflow on Android 9/13 with BlueStacks 5.22.297.1001. All 792 automated checks pass.

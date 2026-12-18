@@ -1,6 +1,6 @@
 # v23 — More reliable rooting and diagnostics
 
-- Fixes cases where BlueStacks is running but the tool cannot find its ADB connection (#39, #41).
+- Fixes cases where the tool cannot connect to a running BlueStacks instance (#39, #41).
 - Better handling of multiple instances, temporary connection drops, and failed operations.
 - Clearer troubleshooting logs and stronger checks before changing disks or restoring backups.
 - Still one file, with the same bundled Magisk. No antivirus exclusions are added.

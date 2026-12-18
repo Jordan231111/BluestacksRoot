@@ -5,6 +5,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 $work=Join-Path ([IO.Path]::GetTempPath()) ('bsr_distribution_'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($work)
 $pass=0;$fail=0
+$savedInputEncoding=[Console]::InputEncoding
 function Check($ok,$name){if($ok){$script:pass++;Write-Host "[PASS] $name"}else{$script:fail++;Write-Host "[FAIL] $name"}}
 function Run-Ps([string[]]$Arguments){Invoke-BsrNative 'powershell.exe' (@('-NoProfile','-ExecutionPolicy','Bypass','-File')+$Arguments) 90}
 try{
@@ -71,6 +72,9 @@ try{
     }
     $isAdmin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
     if($isAdmin){
+        # .NET Framework's redirected-input writer uses Console.InputEncoding.
+        # A UTF-8 BOM on hosted runners becomes part of the first menu choice.
+        [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)
         $info=New-Object Diagnostics.ProcessStartInfo
         $info.FileName=$env:ComSpec;$info.Arguments='/d /v:off /c ""'+$cmdFile+'""'
         $info.UseShellExecute=$false;$info.CreateNoWindow=$true
@@ -97,6 +101,7 @@ try{
     }else{Write-Host '[SKIP] elevated batch bootstrap (embedded launcher was exercised without UAC)'}
 }catch{$fail++;Write-Host "[FAIL] $_";Write-Host $_.ScriptStackTrace}
 finally{
+    [Console]::InputEncoding=$savedInputEncoding
     $resolved=[IO.Path]::GetFullPath($work)
     $tempRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\'
     if($resolved.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase) -and [IO.Path]::GetFileName($resolved) -match '^bsr_distribution_[a-f0-9]{32}$'){
