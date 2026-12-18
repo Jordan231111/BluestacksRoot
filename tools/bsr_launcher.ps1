@@ -18,6 +18,7 @@ function Get-LauncherBlock([string]$Name) {
     return $selfText.Substring($start, $stop - $start)
 }
 . ([scriptblock]::Create((Get-LauncherBlock 'HOST')))
+. ([scriptblock]::Create((Get-LauncherBlock 'DEFENDER')))
 
 function Say([string]$Message, [string]$Color='Gray') { Write-Host (Redact-UserPath $Message) -ForegroundColor $Color }
 
@@ -37,9 +38,18 @@ if ($customData) { $script:dataDir = $customData }
 $script:scriptsDir = $null
 $script:enginePath = $null
 $script:magiskPath = $null
+$script:defenderProtection = $null
 function Initialize-LauncherScripts {
+    if($script:defenderProtection){
+        Set-BsrDefenderCoverage $script:defenderProtection.Context -Files @($selfPath) -RuntimeRoot $script:defenderProtection.RuntimeRoot
+    }
     if ($script:enginePath -and (Test-Path -LiteralPath $script:enginePath)) { return }
-    $script:scriptsDir = Join-Path ([IO.Path]::GetTempPath()) ('bsr_launcher_' + [guid]::NewGuid().ToString('N'))
+    if($script:defenderProtection){
+        $script:scriptsDir=New-BsrRuntimeSession $script:defenderProtection.RuntimeRoot 'launcher'
+    }else{
+        # Dot-sourced developer fixtures perform no protection changes.
+        $script:scriptsDir = Join-Path ([IO.Path]::GetTempPath()) ('bsr_launcher_' + [guid]::NewGuid().ToString('N'))
+    }
     [void][IO.Directory]::CreateDirectory($script:scriptsDir)
     foreach ($name in @('ENGINE','MAGISK')) {
         $code = Get-LauncherBlock $name
@@ -149,6 +159,10 @@ function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
 
 function Invoke-LauncherAction([string]$Base, [switch]$Undo, [switch]$Full) {
     $paths = Resolve-LauncherPaths $Base
+    if($script:defenderProtection){
+        $targets=Get-BsrDefenderTargetFiles $paths.BSR_DATADIR $paths.BSR_INSTALL $paths.BSR_INSTANCE $paths.BSR_VHD
+        Set-BsrDefenderCoverage $script:defenderProtection.Context -Files $targets
+    }
     $action = if ($Undo) { 'Undo' } else { 'Auto' }
     $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$script:magiskPath,'-Action',$action,
         '-SelfCmd',$selfPath,'-Engine',$script:enginePath,'-Instance',$paths['BSR_INSTANCE'],
@@ -178,6 +192,8 @@ function Invoke-LauncherAction([string]$Base, [switch]$Undo, [switch]$Full) {
 if ($MyInvocation.InvocationName -ne '.') {
     $menuExitCode=0
     try {
+        # Establish effective coverage before extracting or starting payloads.
+        $script:defenderProtection=Initialize-BsrDefenderProtection $selfPath
         while ($true) {
             Show-LauncherMenu
             $choice=Read-Host '  Enter option > '
@@ -215,11 +231,15 @@ if ($MyInvocation.InvocationName -ne '.') {
             } catch { $menuExitCode=1; Say "[!] $($_.Exception.Message)" Red }
             [void](Read-Host 'Press Enter to return to the menu')
         }
-    } finally {
+    } catch { $menuExitCode=1; Say "[!] $($_.Exception.Message)" Red }
+    finally {
         if ($scriptsDir) {
             $resolved=[IO.Path]::GetFullPath($scriptsDir)
             $parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\'
-            if ($resolved.StartsWith($parent,[StringComparison]::OrdinalIgnoreCase) -and
+            if($script:defenderProtection){
+                try{Remove-BsrRuntimeSession $resolved $script:defenderProtection.RuntimeRoot}
+                catch{Say "[!] Runtime cleanup failed: $($_.Exception.Message)" Yellow;$menuExitCode=1}
+            }elseif ($resolved.StartsWith($parent,[StringComparison]::OrdinalIgnoreCase) -and
                 [IO.Path]::GetFileName($resolved) -match '^bsr_launcher_[a-f0-9]{32}$') {
                 Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
             }

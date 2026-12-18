@@ -19,3 +19,179 @@ $capability=[ordered]@{
 }
 $capability | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $evidence 'capability.json') -Encoding UTF8
 $capability | ConvertTo-Json -Depth 6 | Write-Output
+
+$repo=Split-Path -Parent $PSScriptRoot
+. (Join-Path $repo 'tools\bsr_host.ps1')
+. (Join-Path $repo 'tools\bsr_defender.ps1')
+$results=New-Object System.Collections.Generic.List[object]
+function Assert-BsrCi([bool]$Condition,[string]$Name){
+    $results.Add([pscustomobject]@{Name=$Name;Passed=$Condition;Time=(Get-Date -Format o)})
+    $results | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $evidence 'results.json') -Encoding UTF8
+    if(-not $Condition){throw "FAIL: $Name"}
+    Write-Output "PASS: $Name"
+}
+function Write-BsrEicar([string]$Path){
+    # Official harmless 68-byte antivirus test string. It is never executed.
+    $test='X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+    [IO.File]::WriteAllBytes($Path,[Text.Encoding]::ASCII.GetBytes($test))
+}
+function Get-BsrCiDetection([string]$Path){
+    @(Get-MpThreatDetection -ErrorAction Stop | Where-Object {
+        @($_.Resources | Where-Object {$_ -match [regex]::Escape($Path)}).Count -gt 0
+    })
+}
+$testRoot=Join-Path $env:SystemDrive ('bsr_defender_ci_'+[guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($testRoot)
+try{
+    # Hosted images deliberately disable scanning and exclude C:/D:. Remove
+    # those test-host defaults and enable protection before claiming coverage.
+    # These calls are unreachable outside an explicitly opted-in hosted job.
+    Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false -ErrorAction Stop
+    foreach($entry in @((Get-MpPreference).ExclusionPath | Where-Object {$_})){
+        Remove-MpPreference -ExclusionPath $entry -ErrorAction Stop
+    }
+    foreach($entry in @((Get-MpPreference).ExclusionExtension | Where-Object {$_})){
+        Remove-MpPreference -ExclusionExtension $entry -ErrorAction Stop
+    }
+    foreach($entry in @((Get-MpPreference).ExclusionProcess | Where-Object {$_})){
+        Remove-MpPreference -ExclusionProcess $entry -ErrorAction Stop
+    }
+    try{Update-MpSignature -ErrorAction Stop}catch{Write-Warning "Signature update unavailable: $($_.Exception.Message)"}
+    $active=Get-MpComputerStatus
+    $active | Select-Object AMProductVersion,AMEngineVersion,AntivirusSignatureVersion,AntivirusSignatureLastUpdated,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,IsTamperProtected |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'active-status.json') -Encoding UTF8
+    Assert-BsrCi ($active.AntivirusEnabled -and $active.RealTimeProtectionEnabled) 'real Defender antivirus and real-time scanning are active'
+    $context=New-BsrDefenderContext
+    Assert-BsrCi $context.Active 'production detector recognizes the real active backend'
+    $control=Join-Path $testRoot 'outside-control.txt'
+    [IO.File]::WriteAllText($control,'ordinary baseline')
+    Assert-BsrCi (-not (Test-BsrDefenderExclusion $context $control)) 'control file has no inherited CI exclusion'
+    try{Write-BsrEicar $control}catch{Write-Output "Control write was intercepted: $($_.Exception.Message)"}
+    $detected=@()
+    for($attempt=0;$attempt -lt 30;$attempt++){
+        $detected=@(Get-BsrCiDetection $control)
+        if($detected.Count -and -not [IO.File]::Exists($control)){break}
+        Start-Sleep -Seconds 2
+    }
+    Assert-BsrCi ($detected.Count -gt 0 -and -not [IO.File]::Exists($control)) 'unexcluded harmless EICAR control is detected and removed'
+
+    $protectedFile=Join-Path $testRoot ("protected O'Brien [1] & ! "+[char]0xe9+'.txt')
+    [IO.File]::WriteAllText($protectedFile,'ordinary baseline')
+    $sentinel=Join-Path $testRoot 'existing-user-setting.txt'
+    [IO.File]::WriteAllText($sentinel,'existing setting')
+    Add-MpPreference -ExclusionPath $sentinel -ErrorAction Stop
+    $beforeProtection=Get-MpComputerStatus
+    Set-BsrDefenderCoverage $context -Files @($protectedFile)
+    Assert-BsrCi (Test-BsrDefenderExclusion $context $protectedFile) 'production addition creates effective exact-file coverage'
+    $beforeCount=@((Get-MpPreference).ExclusionPath).Count
+    Set-BsrDefenderCoverage $context -Files @($protectedFile,$protectedFile.ToUpperInvariant())
+    Assert-BsrCi (@((Get-MpPreference).ExclusionPath).Count -eq $beforeCount) 'existing coverage and differently cased duplicates are reused'
+    Assert-BsrCi (Test-BsrDefenderExclusion $context $sentinel) 'pre-existing user exclusion is preserved'
+    Write-BsrEicar $protectedFile
+    Start-Sleep -Seconds 4
+    Assert-BsrCi ([IO.File]::Exists($protectedFile) -and (Get-Item -LiteralPath $protectedFile).Length -eq 68 -and @(Get-BsrCiDetection $protectedFile).Count -eq 0) 'exact excluded file survives active real-time scanning'
+    # Remove only this test-file entry to prove the retained bytes are actually
+    # detectable and were not merely skipped because the engine was inactive.
+    Remove-MpPreference -ExclusionPath $protectedFile -ErrorAction Stop
+    Assert-BsrCi (-not (Test-BsrDefenderExclusion $context $protectedFile)) 'test removal makes the same file eligible for scanning'
+    try{Start-MpScan -ScanType CustomScan -ScanPath $protectedFile -ErrorAction Stop}catch{Write-Output "Control scan result: $($_.Exception.Message)"}
+    for($attempt=0;$attempt -lt 30;$attempt++){
+        if(@(Get-BsrCiDetection $protectedFile).Count -gt 0 -and -not [IO.File]::Exists($protectedFile)){break}
+        Start-Sleep -Seconds 2
+    }
+    Assert-BsrCi (@(Get-BsrCiDetection $protectedFile).Count -gt 0 -and -not [IO.File]::Exists($protectedFile)) 'same EICAR bytes are detected after test exclusion removal'
+
+    $runtime=Initialize-BsrRuntimeRoot
+    Set-BsrDefenderCoverage $context -RuntimeRoot $runtime
+    $session=New-BsrRuntimeSession $runtime 'session'
+    $runtimeProbe=Join-Path $session 'runtime-control.txt'
+    Write-BsrEicar $runtimeProbe
+    Start-Sleep -Seconds 3
+    Assert-BsrCi ([IO.File]::Exists($runtimeProbe) -and (Test-BsrDefenderExclusion $context $runtimeProbe)) 'private session inherits the verified stable runtime exclusion'
+    $acl=Get-Acl -LiteralPath $runtime
+    $allow=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object AccessControlType -eq 'Allow')
+    Assert-BsrCi ($acl.AreAccessRulesProtected -and @($allow | Where-Object {$_.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544')}).Count -eq 0) 'persistent runtime directory allows only administrators and SYSTEM'
+    Remove-BsrRuntimeSession $session $runtime
+    Assert-BsrCi (-not [IO.Directory]::Exists($session) -and (Test-BsrDefenderExclusion $context $runtime)) 'session files are cleaned while requested exclusion remains'
+    $afterProtection=Get-MpComputerStatus
+    Assert-BsrCi ($afterProtection.RealTimeProtectionEnabled -and $afterProtection.AntivirusEnabled -and $afterProtection.IsTamperProtected -eq $beforeProtection.IsTamperProtected) 'production preparation preserves real-time and tamper-protection state'
+
+    # Start the exact standalone distribution. Input is explicitly BOM-free.
+    $rooterDirectory=Join-Path $testRoot ("Standalone [1] & O'Brien ! "+[char]0xe9)
+    [void][IO.Directory]::CreateDirectory($rooterDirectory)
+    $rooter=Join-Path $rooterDirectory 'blueStackRoot.cmd'
+    Copy-Item -LiteralPath (Join-Path $repo 'blueStackRoot.cmd') -Destination $rooter
+    $originalInput=[Console]::InputEncoding
+    [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)
+    try{
+        for($run=1;$run -le 2;$run++){
+            $info=New-Object Diagnostics.ProcessStartInfo
+            $info.FileName=$env:ComSpec;$info.Arguments='/d /v:off /c ""'+$rooter+'""'
+            $info.UseShellExecute=$false;$info.CreateNoWindow=$true
+            $info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+            $process=[Diagnostics.Process]::Start($info)
+            try{
+                $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
+                $process.StandardInput.WriteLine('0');$process.StandardInput.Close()
+                if(-not $process.WaitForExit(120000)){$process.Kill();throw 'Standalone Defender preparation timed out.'}
+                $output=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
+                [IO.File]::WriteAllText((Join-Path $evidence ('standalone-'+$run+'.log')),$output)
+                Assert-BsrCi ($process.ExitCode -eq 0 -and $output -match 'Defender coverage verified') "standalone run $run verifies protection before showing its menu"
+            }finally{$process.Dispose()}
+            Assert-BsrCi (Test-BsrDefenderExclusion $context $rooter) "standalone run $run retains its exact script exclusion after exit"
+            $count=@((Get-MpPreference).ExclusionPath).Count
+            if($run -eq 1){$firstCount=$count}else{Assert-BsrCi ($count -eq $firstCount) 'repeated standalone launches do not grow the exclusion list'}
+        }
+    }finally{[Console]::InputEncoding=$originalInput}
+    Assert-BsrCi (-not (Test-BsrDefenderExclusion $context $rooterDirectory)) 'script exemption does not exempt its containing download directory'
+    Assert-BsrCi ((Get-BsrFileHash $rooter) -ceq (Get-BsrFileHash (Join-Path $repo 'blueStackRoot.cmd'))) 'real-time-protected standalone build retains the exact distribution bytes'
+
+    # Resolve an isolated BlueStacks-shaped layout through the real launcher.
+    # Its invalid disk forces a stop before patching or booting anything.
+    $layout=Join-Path $testRoot 'BlueStacks fixture'
+    $instanceFolder=Join-Path $layout 'Engine\Pie64'
+    $peerFolder=Join-Path $layout 'Engine\Tiramisu64'
+    foreach($folder in @($layout,$instanceFolder,$peerFolder)){[void][IO.Directory]::CreateDirectory($folder)}
+    $configuration=Join-Path $layout 'bluestacks.conf'
+    [IO.File]::WriteAllText($configuration,'bst.instance.Pie64.enable_root_access="0"')
+    $disk=Join-Path $instanceFolder 'Root.vhd'
+    $dataDisk=Join-Path $instanceFolder 'Data.vhdx'
+    $player=Join-Path $layout 'HD-Player.exe'
+    $peerDisk=Join-Path $peerFolder 'Data.vhdx'
+    foreach($path in @($disk,$dataDisk,$player,$peerDisk,(Join-Path $layout 'HD-Adb.exe'))){[IO.File]::WriteAllText($path,'harmless invalid fixture')}
+    [IO.File]::WriteAllText((Join-Path $instanceFolder 'Pie64.bstk'),'<VirtualBox><HardDisk location="Root.vhd"/><HardDisk location="Data.vhdx"/></VirtualBox>')
+    [IO.File]::WriteAllText((Join-Path $rooterDirectory 'bluestacksconfig.txt'),$layout)
+    $beforeFiles=@{}
+    foreach($path in @($disk,$dataDisk,$player,$configuration)){$beforeFiles[$path]=Get-BsrFileHash $path}
+    $originalInput=[Console]::InputEncoding
+    [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)
+    $process=[Diagnostics.Process]::Start($info)
+    try{
+        $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
+        $process.StandardInput.WriteLine("1`r`n`r`n0");$process.StandardInput.Close()
+        if(-not $process.WaitForExit(180000)){$process.Kill();throw 'Standalone preflight fixture timed out.'}
+        $output=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
+        [IO.File]::WriteAllText((Join-Path $evidence 'standalone-preflight.log'),$output)
+        Assert-BsrCi ($process.ExitCode -ne 0 -and $output -match 'Truncated|Unknown disk content|detected Unknown') 'real standalone pipeline reaches the disk preflight and rejects the invalid fixture'
+    }finally{$process.Dispose();[Console]::InputEncoding=$originalInput}
+    foreach($path in @($disk,$dataDisk,$player)){
+        Assert-BsrCi (Test-BsrDefenderExclusion $context $path) ("actual selected target has effective coverage: "+[IO.Path]::GetFileName($path))
+    }
+    Assert-BsrCi (-not (Test-BsrDefenderExclusion $context $peerDisk)) 'other Android instance data receives no exclusion'
+    Assert-BsrCi (-not (Test-BsrDefenderExclusion $context $layout)) 'the BlueStacks install/data directory itself receives no exclusion'
+    $unchanged=$true
+    foreach($path in $beforeFiles.Keys){if((Get-BsrFileHash $path) -cne $beforeFiles[$path]){$unchanged=$false}}
+    Assert-BsrCi $unchanged 'failed preflight leaves the player, disks and configuration byte-identical'
+    Assert-BsrCi (@(Get-ChildItem -LiteralPath $runtime -Directory | Where-Object Name -match '^(launcher|session)_').Count -eq 0) 'real launcher and orchestrator clean their private session files after failure'
+    Write-Output "Defender integration complete: $($results.Count) checks passed."
+}catch{
+    $_ | Out-String | Set-Content -LiteralPath (Join-Path $evidence 'failure.txt') -Encoding UTF8
+    throw
+}finally{
+    Get-MpComputerStatus | Select-Object AMProductVersion,AntivirusSignatureVersion,AntivirusEnabled,RealTimeProtectionEnabled,IsTamperProtected |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'final-status.json') -Encoding UTF8
+    Get-MpPreference | Select-Object ExclusionPath,ExclusionProcess,ExclusionExtension,DisableRealtimeMonitoring,DisableBehaviorMonitoring,DisableIOAVProtection,DisableScriptScanning |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'final-preferences.json') -Encoding UTF8
+    Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';StartTime=(Get-Date).AddMinutes(-25)} -ErrorAction SilentlyContinue |
+        Select-Object TimeCreated,Id,Message | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'events.json') -Encoding UTF8
+}

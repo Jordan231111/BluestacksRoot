@@ -59,7 +59,8 @@ try{
         $paths=Resolve-LauncherPaths 'Pie64'
         Check ($paths.BSR_DATADIR -ceq $layout -and $paths.BSR_INSTALL -ceq $fakeInstall -and $paths.BSR_INSTANCE -ceq 'Pie64') 'custom paths containing spaces, brackets, apostrophes, ampersands, ! and Unicode round-trip through the extracted engine'
         $launcher=Get-BsrEmbeddedText ([IO.File]::ReadAllBytes($cmdFile)) 'LAUNCHER'
-        Check ($launcher -notmatch '\b(?:Add|Set|Remove)-MpPreference\b') 'launcher leaves Windows protection settings unchanged, even on interruption'
+        $protection=Get-BsrEmbeddedText ([IO.File]::ReadAllBytes($cmdFile)) 'DEFENDER'
+        Check ($protection -match 'Add-MpPreference -ExclusionPath' -and $protection -notmatch '\b(?:Set|Remove)-MpPreference\b|DisableRealtimeMonitoring|ExclusionProcess|ExclusionExtension') 'Defender preparation preserves existing settings and changes only path exclusions'
     }finally{
         $env:BSR_SELF=$originalSelf
         if($script:scriptsDir){
@@ -72,6 +73,10 @@ try{
     }
     $isAdmin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
     if($isAdmin){
+        # Exercise the real batch entry point without modifying the developer's
+        # antivirus preferences. Real Defender is tested on disposable CI hosts.
+        $fixtureProtection=$protection+"`nfunction Initialize-BsrDefenderProtection { return `$null }`n"
+        [IO.File]::WriteAllBytes($cmdFile,(Set-BsrEmbeddedBlock ([IO.File]::ReadAllBytes($cmdFile)) 'DEFENDER' ([Text.Encoding]::UTF8.GetBytes($fixtureProtection))))
         # .NET Framework's redirected-input writer uses Console.InputEncoding.
         # A UTF-8 BOM on hosted runners becomes part of the first menu choice.
         [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)

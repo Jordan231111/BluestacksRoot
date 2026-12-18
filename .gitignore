@@ -9,3 +9,4 @@ e2e-*.log
 /bluestacksconfig.txt
 /tests/live-shots/
 /bsr_debug_*.log
+/defender-evidence/

@@ -42,6 +42,10 @@ jobs:
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Run-Distribution-Tests.ps1
 
+      - name: Defender preparation and failure simulations
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\Run-Defender-Tests.ps1
+
       # A fresh 5.1 process per culture avoids reusing cached regexes from en-US.
       - name: Launcher locale and console size regressions
         shell: powershell

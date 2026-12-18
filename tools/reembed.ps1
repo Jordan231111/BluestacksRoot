@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [string]$Cmd, [string]$Engine, [string]$Magisk,
-    [string]$HostHelpers, [string]$Diagnostic, [string]$Launcher
+    [string]$HostHelpers, [string]$Diagnostic, [string]$Launcher, [string]$Defender
 )
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'bsr_build.ps1')
@@ -14,12 +14,13 @@ if(-not $Magisk){$Magisk=Join-Path $PSScriptRoot 'bsr_magisk.ps1'}
 if(-not $HostHelpers){$HostHelpers=Join-Path $PSScriptRoot 'bsr_host.ps1'}
 if(-not $Diagnostic){$Diagnostic=Join-Path $PSScriptRoot '..\debug.cmd'}
 if(-not $Launcher){$Launcher=Join-Path $PSScriptRoot 'bsr_launcher.ps1'}
+if(-not $Defender){$Defender=Join-Path $PSScriptRoot 'bsr_defender.ps1'}
 $Cmd=(Resolve-Path -LiteralPath $Cmd).Path
 $Diagnostic=(Resolve-Path -LiteralPath $Diagnostic).Path
 if(Test-SamePath $Cmd $Diagnostic){throw 'The two distribution paths must be distinct.'}
 $bytes=[IO.File]::ReadAllBytes($Cmd)
 $original=$bytes.Length
-$sources=[ordered]@{ENGINE=$Engine;MAGISK=$Magisk;HOST=$HostHelpers;LAUNCHER=$Launcher}
+$sources=[ordered]@{ENGINE=$Engine;MAGISK=$Magisk;HOST=$HostHelpers;LAUNCHER=$Launcher;DEFENDER=$Defender}
 $blocks=@{}
 foreach($tag in $sources.Keys){
     $source=[IO.File]::ReadAllText((Resolve-Path -LiteralPath $sources[$tag]).Path).TrimEnd("`r","`n")
@@ -27,6 +28,14 @@ foreach($tag in $sources.Keys){
     if($tag -eq 'HOST'){$hostText=$source}
     if($tag -eq 'MAGISK'){$probeText=Get-BsrProbeSource $source}
     $blocks[$tag]=[Text.Encoding]::UTF8.GetBytes($source+"`r`n")
+}
+if((Find-BsrMarker $bytes '__BSR_DEFENDER_BEGIN__') -lt 0){
+    # Upgrade an older distribution template without rewriting its payloads.
+    $tail=[Text.Encoding]::ASCII.GetBytes("`r`n__BSR_DEFENDER_BEGIN__`r`n__BSR_DEFENDER_END__`r`n")
+    $extended=[byte[]]::new($bytes.Length+$tail.Length)
+    [Array]::Copy($bytes,0,$extended,0,$bytes.Length)
+    [Array]::Copy($tail,0,$extended,$bytes.Length,$tail.Length)
+    $bytes=$extended
 }
 $bytes=Set-BsrEmbeddedBlocks $bytes $blocks
 foreach($tag in $blocks.Keys){
@@ -54,4 +63,4 @@ Assert-BsrScript (Get-BsrEmbeddedText $debugBytes 'PROBE') 'PROBE'
 if(((Get-BsrEmbeddedText $debugBytes 'HOST') -replace "`r`n","`n").TrimEnd("`n") -cne ($hostText -replace "`r`n","`n")){throw 'Diagnostic HOST differs from its source'}
 Write-BsrBuild $Cmd $bytes
 Write-BsrBuild $Diagnostic $debugBytes
-Write-Host "Re-embedded $original -> $($bytes.Length) bytes. Validated four scripts and the diagnostic helpers." -ForegroundColor Green
+Write-Host "Re-embedded $original -> $($bytes.Length) bytes. Validated $($sources.Count) scripts and the diagnostic helpers." -ForegroundColor Green

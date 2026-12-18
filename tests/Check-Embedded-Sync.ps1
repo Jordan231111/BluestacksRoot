@@ -9,7 +9,7 @@ function Check($ok,$name){
     else{$script:fail++;Write-Host "[FAIL] $name" -ForegroundColor Red}
 }
 function Norm([string]$text){($text -replace "`r`n","`n").TrimEnd("`n")}
-foreach($pair in @(@('ENGINE','bsr_engine.ps1'),@('MAGISK','bsr_magisk.ps1'),@('HOST','bsr_host.ps1'),@('LAUNCHER','bsr_launcher.ps1'))){
+foreach($pair in @(@('ENGINE','bsr_engine.ps1'),@('MAGISK','bsr_magisk.ps1'),@('HOST','bsr_host.ps1'),@('LAUNCHER','bsr_launcher.ps1'),@('DEFENDER','bsr_defender.ps1'))){
     try{
         $embedded=Get-BsrEmbeddedText $bytes $pair[0]
         Assert-BsrScript $embedded $pair[0]

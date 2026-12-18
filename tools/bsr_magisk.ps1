@@ -72,8 +72,20 @@ if ($SelfCmd) {
     $hostCode = Extract-Block $SelfCmd 'HOST' 'HOST'
     if (-not $hostCode) { throw 'Embedded HOST helpers are missing; re-download the complete blueStackRoot.cmd.' }
     . ([scriptblock]::Create($hostCode))
+    $defenderCode=Extract-Block $SelfCmd 'DEFENDER' 'DEFENDER'
+    if(-not $defenderCode){throw 'Embedded Defender preparation helpers are missing.'}
+    . ([scriptblock]::Create($defenderCode))
 } else {
     . (Join-Path $Here 'bsr_host.ps1')
+    . (Join-Path $Here 'bsr_defender.ps1')
+}
+$script:DefenderProtection=$null
+$script:DefenderTargets=@()
+
+function Confirm-BsrActionProtection {
+    if($script:DefenderProtection){
+        Set-BsrDefenderCoverage $script:DefenderProtection.Context -Files $script:DefenderTargets -RuntimeRoot $script:DefenderProtection.RuntimeRoot
+    }
 }
 
 function Say($m,$c='Gray'){ Write-Host (Redact-UserPath $m) -ForegroundColor $c }
@@ -785,6 +797,7 @@ function Boot-And-Wait([int]$timeoutSec=300){
 #  ACTIONS
 # ====================================================================
 function Do-Prep {
+    Confirm-BsrActionProtection
     Assert-BlueStacksHostTools
     $payload='Magisk APK'
     try {
@@ -893,6 +906,7 @@ function Do-Prep {
 }
 
 function Do-Data([switch]$Prepared) {
+    Confirm-BsrActionProtection
     Ensure-MagiskApk
     Say '==== DATA (online, bootstrap su) ====' Cyan
     $stage = Join-Path $script:WorkDir 'databin'
@@ -957,6 +971,7 @@ echo BSR_DATA_OK
 }
 
 function Do-Clean {
+    Confirm-BsrActionProtection
     Ensure-Debugfs
     Say '==== CLEAN (offline: erase bootstrap su, restore stock bindmount) ====' Cyan
     Stop-BlueStacksForOfflineEdit
@@ -986,6 +1001,7 @@ function Do-Clean {
 }
 
 function Do-Finalize {
+    Confirm-BsrActionProtection
     Say '==== FINALIZE (emulator root OFF + shareable master) ====' Cyan
     Set-ConfKeys ([ordered]@{ "bst.instance.$Instance.enable_root_access"='0'; 'bst.feature.rooting'='0' })
     # Ensure the shared master Root.vhd + fastboot.vdi are Readonly so MULTIPLE instances can attach
@@ -1097,6 +1113,7 @@ echo SWEEPDONE
 }
 
 function Do-Undo {
+    Confirm-BsrActionProtection
     Assert-BlueStacksHostTools
     if($Full){
         foreach($backup in @("$Vhd.bsrbak",(Join-Path $Install 'HD-Player.exe.bak'))){
@@ -1182,6 +1199,12 @@ if ($MyInvocation.InvocationName -ne '.') {
     $operationLock = $null
     try {
         $operationLock = Enter-BsrOperationLock
+        $protectionSource=if($SelfCmd){$SelfCmd}else{$Self}
+        $script:DefenderProtection=Initialize-BsrDefenderProtection $protectionSource
+        $script:DefenderTargets=@(Get-BsrDefenderTargetFiles $DataRoot $Install $Instance $Vhd)
+        if($MagiskApk){$script:DefenderTargets+=@($MagiskApk)}
+        Confirm-BsrActionProtection
+        $script:WorkDir=New-BsrRuntimeSession $script:DefenderProtection.RuntimeRoot 'session'
         switch($Action){
             'Prep'     { Do-Prep }
             'Data'     { Do-Data }
@@ -1198,7 +1221,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         if(Test-Path -LiteralPath $script:WorkDir){
             $expectedParent = [IO.Path]::GetFullPath((Join-Path $env:TEMP 'bsr_work')).TrimEnd('\') + '\'
             $resolvedWork = [IO.Path]::GetFullPath($script:WorkDir)
-            if($resolvedWork.StartsWith($expectedParent,[StringComparison]::OrdinalIgnoreCase) -and
+            if($script:DefenderProtection -and (Test-SamePath (Split-Path -Parent $resolvedWork) $script:DefenderProtection.RuntimeRoot)){
+                try{Remove-BsrRuntimeSession $resolvedWork $script:DefenderProtection.RuntimeRoot}
+                catch{Say "[!] Runtime cleanup failed: $($_.Exception.Message)" Yellow}
+            }elseif($resolvedWork.StartsWith($expectedParent,[StringComparison]::OrdinalIgnoreCase) -and
                [IO.Path]::GetFileName($resolvedWork) -match '^session_[a-f0-9]{32}$'){
                 Remove-Item -LiteralPath $resolvedWork -Recurse -Force -ErrorAction SilentlyContinue
             }

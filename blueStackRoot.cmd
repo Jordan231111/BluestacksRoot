@@ -37705,8 +37705,20 @@ if ($SelfCmd) {
     $hostCode = Extract-Block $SelfCmd 'HOST' 'HOST'
     if (-not $hostCode) { throw 'Embedded HOST helpers are missing; re-download the complete blueStackRoot.cmd.' }
     . ([scriptblock]::Create($hostCode))
+    $defenderCode=Extract-Block $SelfCmd 'DEFENDER' 'DEFENDER'
+    if(-not $defenderCode){throw 'Embedded Defender preparation helpers are missing.'}
+    . ([scriptblock]::Create($defenderCode))
 } else {
     . (Join-Path $Here 'bsr_host.ps1')
+    . (Join-Path $Here 'bsr_defender.ps1')
+}
+$script:DefenderProtection=$null
+$script:DefenderTargets=@()
+
+function Confirm-BsrActionProtection {
+    if($script:DefenderProtection){
+        Set-BsrDefenderCoverage $script:DefenderProtection.Context -Files $script:DefenderTargets -RuntimeRoot $script:DefenderProtection.RuntimeRoot
+    }
 }
 
 function Say($m,$c='Gray'){ Write-Host (Redact-UserPath $m) -ForegroundColor $c }
@@ -38418,6 +38430,7 @@ function Boot-And-Wait([int]$timeoutSec=300){
 #  ACTIONS
 # ====================================================================
 function Do-Prep {
+    Confirm-BsrActionProtection
     Assert-BlueStacksHostTools
     $payload='Magisk APK'
     try {
@@ -38526,6 +38539,7 @@ function Do-Prep {
 }
 
 function Do-Data([switch]$Prepared) {
+    Confirm-BsrActionProtection
     Ensure-MagiskApk
     Say '==== DATA (online, bootstrap su) ====' Cyan
     $stage = Join-Path $script:WorkDir 'databin'
@@ -38590,6 +38604,7 @@ echo BSR_DATA_OK
 }
 
 function Do-Clean {
+    Confirm-BsrActionProtection
     Ensure-Debugfs
     Say '==== CLEAN (offline: erase bootstrap su, restore stock bindmount) ====' Cyan
     Stop-BlueStacksForOfflineEdit
@@ -38619,6 +38634,7 @@ function Do-Clean {
 }
 
 function Do-Finalize {
+    Confirm-BsrActionProtection
     Say '==== FINALIZE (emulator root OFF + shareable master) ====' Cyan
     Set-ConfKeys ([ordered]@{ "bst.instance.$Instance.enable_root_access"='0'; 'bst.feature.rooting'='0' })
     # Ensure the shared master Root.vhd + fastboot.vdi are Readonly so MULTIPLE instances can attach
@@ -38730,6 +38746,7 @@ echo SWEEPDONE
 }
 
 function Do-Undo {
+    Confirm-BsrActionProtection
     Assert-BlueStacksHostTools
     if($Full){
         foreach($backup in @("$Vhd.bsrbak",(Join-Path $Install 'HD-Player.exe.bak'))){
@@ -38815,6 +38832,12 @@ if ($MyInvocation.InvocationName -ne '.') {
     $operationLock = $null
     try {
         $operationLock = Enter-BsrOperationLock
+        $protectionSource=if($SelfCmd){$SelfCmd}else{$Self}
+        $script:DefenderProtection=Initialize-BsrDefenderProtection $protectionSource
+        $script:DefenderTargets=@(Get-BsrDefenderTargetFiles $DataRoot $Install $Instance $Vhd)
+        if($MagiskApk){$script:DefenderTargets+=@($MagiskApk)}
+        Confirm-BsrActionProtection
+        $script:WorkDir=New-BsrRuntimeSession $script:DefenderProtection.RuntimeRoot 'session'
         switch($Action){
             'Prep'     { Do-Prep }
             'Data'     { Do-Data }
@@ -38831,7 +38854,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         if(Test-Path -LiteralPath $script:WorkDir){
             $expectedParent = [IO.Path]::GetFullPath((Join-Path $env:TEMP 'bsr_work')).TrimEnd('\') + '\'
             $resolvedWork = [IO.Path]::GetFullPath($script:WorkDir)
-            if($resolvedWork.StartsWith($expectedParent,[StringComparison]::OrdinalIgnoreCase) -and
+            if($script:DefenderProtection -and (Test-SamePath (Split-Path -Parent $resolvedWork) $script:DefenderProtection.RuntimeRoot)){
+                try{Remove-BsrRuntimeSession $resolvedWork $script:DefenderProtection.RuntimeRoot}
+                catch{Say "[!] Runtime cleanup failed: $($_.Exception.Message)" Yellow}
+            }elseif($resolvedWork.StartsWith($expectedParent,[StringComparison]::OrdinalIgnoreCase) -and
                [IO.Path]::GetFileName($resolvedWork) -match '^session_[a-f0-9]{32}$'){
                 Remove-Item -LiteralPath $resolvedWork -Recurse -Force -ErrorAction SilentlyContinue
             }
@@ -43967,6 +43993,7 @@ function Get-LauncherBlock([string]$Name) {
     return $selfText.Substring($start, $stop - $start)
 }
 . ([scriptblock]::Create((Get-LauncherBlock 'HOST')))
+. ([scriptblock]::Create((Get-LauncherBlock 'DEFENDER')))
 
 function Say([string]$Message, [string]$Color='Gray') { Write-Host (Redact-UserPath $Message) -ForegroundColor $Color }
 
@@ -43986,9 +44013,18 @@ if ($customData) { $script:dataDir = $customData }
 $script:scriptsDir = $null
 $script:enginePath = $null
 $script:magiskPath = $null
+$script:defenderProtection = $null
 function Initialize-LauncherScripts {
+    if($script:defenderProtection){
+        Set-BsrDefenderCoverage $script:defenderProtection.Context -Files @($selfPath) -RuntimeRoot $script:defenderProtection.RuntimeRoot
+    }
     if ($script:enginePath -and (Test-Path -LiteralPath $script:enginePath)) { return }
-    $script:scriptsDir = Join-Path ([IO.Path]::GetTempPath()) ('bsr_launcher_' + [guid]::NewGuid().ToString('N'))
+    if($script:defenderProtection){
+        $script:scriptsDir=New-BsrRuntimeSession $script:defenderProtection.RuntimeRoot 'launcher'
+    }else{
+        # Dot-sourced developer fixtures perform no protection changes.
+        $script:scriptsDir = Join-Path ([IO.Path]::GetTempPath()) ('bsr_launcher_' + [guid]::NewGuid().ToString('N'))
+    }
     [void][IO.Directory]::CreateDirectory($script:scriptsDir)
     foreach ($name in @('ENGINE','MAGISK')) {
         $code = Get-LauncherBlock $name
@@ -44098,6 +44134,10 @@ function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
 
 function Invoke-LauncherAction([string]$Base, [switch]$Undo, [switch]$Full) {
     $paths = Resolve-LauncherPaths $Base
+    if($script:defenderProtection){
+        $targets=Get-BsrDefenderTargetFiles $paths.BSR_DATADIR $paths.BSR_INSTALL $paths.BSR_INSTANCE $paths.BSR_VHD
+        Set-BsrDefenderCoverage $script:defenderProtection.Context -Files $targets
+    }
     $action = if ($Undo) { 'Undo' } else { 'Auto' }
     $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$script:magiskPath,'-Action',$action,
         '-SelfCmd',$selfPath,'-Engine',$script:enginePath,'-Instance',$paths['BSR_INSTANCE'],
@@ -44127,6 +44167,8 @@ function Invoke-LauncherAction([string]$Base, [switch]$Undo, [switch]$Full) {
 if ($MyInvocation.InvocationName -ne '.') {
     $menuExitCode=0
     try {
+        # Establish effective coverage before extracting or starting payloads.
+        $script:defenderProtection=Initialize-BsrDefenderProtection $selfPath
         while ($true) {
             Show-LauncherMenu
             $choice=Read-Host '  Enter option > '
@@ -44164,11 +44206,15 @@ if ($MyInvocation.InvocationName -ne '.') {
             } catch { $menuExitCode=1; Say "[!] $($_.Exception.Message)" Red }
             [void](Read-Host 'Press Enter to return to the menu')
         }
-    } finally {
+    } catch { $menuExitCode=1; Say "[!] $($_.Exception.Message)" Red }
+    finally {
         if ($scriptsDir) {
             $resolved=[IO.Path]::GetFullPath($scriptsDir)
             $parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\'
-            if ($resolved.StartsWith($parent,[StringComparison]::OrdinalIgnoreCase) -and
+            if($script:defenderProtection){
+                try{Remove-BsrRuntimeSession $resolved $script:defenderProtection.RuntimeRoot}
+                catch{Say "[!] Runtime cleanup failed: $($_.Exception.Message)" Yellow;$menuExitCode=1}
+            }elseif ($resolved.StartsWith($parent,[StringComparison]::OrdinalIgnoreCase) -and
                 [IO.Path]::GetFileName($resolved) -match '^bsr_launcher_[a-f0-9]{32}$') {
                 Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
             }
@@ -44177,3 +44223,206 @@ if ($MyInvocation.InvocationName -ne '.') {
     exit $menuExitCode
 }
 __BSR_LAUNCHER_END__
+
+__BSR_DEFENDER_BEGIN__
+# Defender compatibility helpers. Loading this file does not change settings.
+# Exclusions intentionally persist. Only effective missing path coverage is added.
+
+function Get-BsrRuntimeRoot {
+    Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'BlueStacksRoot\Runtime'
+}
+
+function ConvertTo-BsrExclusionPath([string]$Path) {
+    if([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)' -or
+       $Path.IndexOfAny([char[]]'*?%') -ge 0){throw 'Defender requires an absolute path without wildcards or environment variables.'}
+    if($Path.Substring(2).Contains(':')){throw 'Alternate streams cannot be excluded by blueStackRoot.'}
+    $full=[IO.Path]::GetFullPath($Path).TrimEnd('\','/')
+    if($full -ieq [IO.Path]::GetPathRoot($full).TrimEnd('\','/') -or $full.Substring(2).Contains(':')){
+        throw 'Drive roots, share roots and alternate streams cannot be excluded by blueStackRoot.'
+    }
+    $full
+}
+
+function Initialize-BsrRuntimeRoot {
+    $root=ConvertTo-BsrExclusionPath (Get-BsrRuntimeRoot)
+    $parent=Split-Path -Parent $root
+    $admins=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $security=[Security.AccessControl.DirectorySecurity]::new()
+    $security.SetAccessRuleProtection($true,$false)
+    $security.SetOwner($admins)
+    foreach($identity in @($admins,$system)){
+        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    }
+    # The persistent excluded directory must not be writable by an unelevated
+    # process. Secure its dedicated parent as well, preventing child replacement.
+    foreach($directory in @($parent,$root)){
+        if(Test-Path -LiteralPath $directory){
+            $item=Get-Item -LiteralPath $directory -Force -ErrorAction Stop
+            if(-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+                throw "Unsafe runtime directory: $directory"
+            }
+            $acl=Get-Acl -LiteralPath $directory -ErrorAction Stop
+            if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @($admins.Value,$system.Value)){
+                throw "The runtime directory has an unexpected owner: $directory"
+            }
+        }else{
+            [void][IO.Directory]::CreateDirectory($directory,$security)
+        }
+        $item=Get-Item -LiteralPath $directory -Force -ErrorAction Stop
+        if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Runtime directory became a reparse point: $directory"}
+        Set-Acl -LiteralPath $directory -AclObject $security -ErrorAction Stop
+        $actual=Get-Acl -LiteralPath $directory -ErrorAction Stop
+        $allow=@($actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object AccessControlType -eq 'Allow')
+        if(-not $actual.AreAccessRulesProtected -or
+           $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $admins.Value -or
+           @($allow | Where-Object {$_.IdentityReference.Value -notin @($admins.Value,$system.Value)}).Count){
+            throw "Could not restrict the runtime directory to administrators and SYSTEM: $directory"
+        }
+    }
+    $root
+}
+
+function New-BsrRuntimeSession([string]$RuntimeRoot,[ValidateSet('launcher','session')][string]$Kind) {
+    $root=ConvertTo-BsrExclusionPath $RuntimeRoot
+    $directory=Join-Path $root ($Kind+'_'+[guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($directory)
+    $directory
+}
+
+function Remove-BsrRuntimeSession([string]$Path,[string]$RuntimeRoot) {
+    $full=[IO.Path]::GetFullPath($Path)
+    if(-not (Test-SamePath (Split-Path -Parent $full) $RuntimeRoot) -or
+       (Split-Path -Leaf $full) -notmatch '^(?:launcher|session)_[a-f0-9]{32}$'){
+        throw 'Refusing cleanup outside the private runtime session.'
+    }
+    if(Test-Path -LiteralPath $full){
+        if((Get-Item -LiteralPath $full -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Refusing recursive cleanup of a runtime reparse point.'}
+        Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
+    }
+}
+
+function Get-BsrDefenderState {
+    $service=Get-Service -Name WinDefend -ErrorAction SilentlyContinue
+    if(-not $service){return [pscustomobject]@{Active=$false;Reason='Microsoft Defender is not installed.';Status=$null}}
+    if($service.Status -eq 'Stopped'){
+        return [pscustomobject]@{Active=$false;Reason='Microsoft Defender is not running. Defender exclusion coverage is not active.';Status=$null}
+    }
+    if($service.Status -ne 'Running'){throw "Microsoft Defender is $($service.Status). Retry after its service has settled."}
+    try{$status=Get-MpComputerStatus -ErrorAction Stop}
+    catch{throw "Cannot verify the running Defender service: $($_.Exception.Message)"}
+    if(-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled){
+        return [pscustomobject]@{Active=$false;Reason="Microsoft Defender antivirus is inactive ($($status.AMRunningMode)). Other security products are not configured by this tool.";Status=$status}
+    }
+    [pscustomobject]@{Active=$true;Reason='Microsoft Defender antivirus is active.';Status=$status}
+}
+
+function Get-BsrDefenderCommand {
+    $candidates=New-Object System.Collections.Generic.List[string]
+    $location=(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows Defender' -Name InstallLocation -ErrorAction SilentlyContinue).InstallLocation
+    $platform=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows Defender\Platform'
+    if(Test-Path -LiteralPath $platform){
+        foreach($folder in (Get-ChildItem -LiteralPath $platform -Directory | Sort-Object Name -Descending)){
+            $candidates.Add((Join-Path $folder.FullName 'MpCmdRun.exe'))
+        }
+    }
+    if($location){$candidates.Add((Join-Path $location 'MpCmdRun.exe'))}
+    $candidates.Add((Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Windows Defender\MpCmdRun.exe'))
+    foreach($candidate in ($candidates | Select-Object -Unique)){
+        if(-not [IO.File]::Exists($candidate)){continue}
+        $version=(Get-Item -LiteralPath $candidate).VersionInfo
+        $number=[version]::new($version.FileMajorPart,$version.FileMinorPart,$version.FileBuildPart,$version.FilePrivatePart)
+        if($number -lt [version]'4.18.2111.5'){continue}
+        $signature=Get-AuthenticodeSignature -LiteralPath $candidate -ErrorAction Stop
+        if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)'){
+            throw "Defender verification tool has an unexpected signature: $candidate"
+        }
+        return $candidate
+    }
+    throw 'The signed Defender verification tool MpCmdRun.exe was not found. Update or repair Microsoft Defender before continuing.'
+}
+
+function New-BsrDefenderContext {
+    $state=Get-BsrDefenderState
+    $command=$null
+    if($state.Active){$command=Get-BsrDefenderCommand}
+    [pscustomobject]@{Active=$state.Active;Reason=$state.Reason;Command=$command;Added=0;Existing=0}
+}
+
+function Test-BsrDefenderExclusion($Context,[string]$Path) {
+    $result=Invoke-BsrNative $Context.Command @('-CheckExclusion','-Path',$Path) 30
+    if($result.ExitCode -eq 0){return $true}
+    if($result.ExitCode -eq 1){return $false}
+    throw "Defender could not verify exclusion coverage (exit $($result.ExitCode)): $($result.Output)"
+}
+
+function Set-BsrDefenderCoverage($Context,[string[]]$Files=@(),[string]$RuntimeRoot) {
+    # Validate the whole request before changing any preferences. The only
+    # directory exemption is the dedicated, administrator-owned runtime folder.
+    $paths=New-Object System.Collections.Generic.List[string]
+    foreach($file in $Files){
+        $path=ConvertTo-BsrExclusionPath $file
+        if(-not [IO.File]::Exists($path)){throw "Required file is missing or inaccessible before Defender preparation: $path"}
+        if(-not $paths.Contains($path)){$paths.Add($path)}
+    }
+    if($RuntimeRoot){
+        $runtime=ConvertTo-BsrExclusionPath $RuntimeRoot
+        if(-not (Test-SamePath $runtime (Get-BsrRuntimeRoot)) -or -not [IO.Directory]::Exists($runtime)){
+            throw 'Only the dedicated blueStackRoot runtime directory can receive a directory exclusion.'
+        }
+        $paths.Add($runtime)
+    }
+    if(-not $Context.Active){return}
+    foreach($path in $paths){
+        if(Test-BsrDefenderExclusion $Context $path){$Context.Existing++;continue}
+        try{
+            # Add preserves existing preferences. Never replace the exclusion
+            # list, disable protection, or modify ASR / tamper-protection policy.
+            Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+        }catch{throw "Defender refused the required exclusion for '$path'. No BlueStacks changes should proceed. $($_.Exception.Message)"}
+        $verified=$false
+        for($attempt=0;$attempt -lt 5;$attempt++){
+            if(Test-BsrDefenderExclusion $Context $path){$verified=$true;break}
+            if($attempt -lt 4){Start-Sleep -Milliseconds 400}
+        }
+        if(-not $verified){throw "Defender did not apply the exclusion for '$path'. A managed policy or tamper protection may prevent local changes. BlueStacks changes are blocked."}
+        $Context.Added++
+        Write-Host (Redact-UserPath "[+] Defender exclusion verified: $path") -ForegroundColor DarkGray
+    }
+}
+
+function Initialize-BsrDefenderProtection([string]$SelfPath) {
+    $runtime=Initialize-BsrRuntimeRoot
+    $context=New-BsrDefenderContext
+    Set-BsrDefenderCoverage $context -Files @($SelfPath) -RuntimeRoot $runtime
+    if($context.Active){Write-Host '[+] Defender coverage verified. Exclusions stay in place for future runs.' -ForegroundColor Green}
+    else{Write-Host ('[!] '+$context.Reason) -ForegroundColor Yellow}
+    [pscustomobject]@{Context=$context;RuntimeRoot=$runtime}
+}
+
+function Get-BsrDefenderTargetFiles([string]$DataRoot,[string]$Install,[string]$Instance,[string]$Vhd) {
+    if($Instance -cnotmatch '^[A-Za-z0-9_]+$'){throw 'Invalid instance identifier for Defender preparation.'}
+    $directory=Join-Path (Join-Path $DataRoot 'Engine') $Instance
+    $bstk=Join-Path $directory ($Instance+'.bstk')
+    $expected=Get-BsrRootImage $DataRoot $Instance
+    if(-not (Test-SamePath $expected $Vhd)){throw 'Defender preparation found a conflicting master disk.'}
+    $dataFiles=New-Object System.Collections.Generic.List[string]
+    $settings=[Xml.XmlReaderSettings]::new();$settings.DtdProcessing='Prohibit';$settings.XmlResolver=$null
+    $reader=[Xml.XmlReader]::Create($bstk,$settings)
+    try{
+        while($reader.Read()){
+            if($reader.NodeType -ne 'Element' -or $reader.LocalName -notin 'HardDisk','Disk'){continue}
+            $location=$reader.GetAttribute('location')
+            if(-not $location -or [IO.Path]::GetFileName($location) -notmatch '^Data\.(vhdx?|vdi)$'){continue}
+            $path=[IO.Path]::GetFullPath([IO.Path]::Combine($directory,$location))
+            $engine=[IO.Path]::GetFullPath((Join-Path $DataRoot 'Engine')).TrimEnd('\')+'\'
+            if($path.StartsWith($engine,[StringComparison]::OrdinalIgnoreCase) -and
+               -not (Test-SamePath (Split-Path -Parent $path) $directory)){throw 'The declared data disk belongs to another instance.'}
+            if(-not $dataFiles.Contains($path)){$dataFiles.Add($path)}
+        }
+    }finally{$reader.Dispose()}
+    if($dataFiles.Count -ne 1){throw 'Cannot identify exactly one data disk for Defender preparation. Open the intended instance once and retry.'}
+    @((Join-Path $Install 'HD-Player.exe'),$Vhd,$dataFiles[0])
+}
+__BSR_DEFENDER_END__
