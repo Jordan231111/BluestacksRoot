@@ -69,8 +69,8 @@ try{
             if($active.AntivirusEnabled -and $active.RealTimeProtectionEnabled -and $context.Active){
                 $probe=Join-Path $testRoot 'readiness.txt'
                 [IO.File]::WriteAllText($probe,'readiness probe')
-                $null=Test-BsrDefenderExclusion $context $probe
-                $ready=$true;break
+                if(-not (Test-BsrDefenderExclusion $context $probe)){$ready=$true;break}
+                $lastReadinessError='The removed runner-wide exclusions have not yet stopped applying.'
             }
         }catch{$lastReadinessError=$_.Exception.Message}
         Start-Sleep -Seconds 2
