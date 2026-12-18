@@ -1,0 +1,44 @@
+name: Defender compatibility
+
+on:
+  push:
+    branches: [main, defender-compatibility]
+    paths:
+      - '.github/workflows/defender.yml'
+      - 'tests/**'
+      - 'tools/**'
+      - 'blueStackRoot.cmd'
+      - 'debug.cmd'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: defender-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  defender:
+    name: Defender on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Defender integration
+        shell: powershell
+        run: ./tests/Run-Defender-CI.ps1 -HostedRunner
+      - name: Retain Defender evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: defender-${{ matrix.os }}
+          path: defender-evidence/
+          if-no-files-found: warn
+          retention-days: 14
