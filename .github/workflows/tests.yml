@@ -6,7 +6,7 @@ name: tests
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, defender-compatibility ]
     paths-ignore:
       - '**.md'
       - 'docs/**'

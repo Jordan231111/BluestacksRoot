@@ -36,6 +36,8 @@ try{
         $script:fakeService.Status='Running'
         function Get-MpComputerStatus {throw 'fixture denied status query'}
         Reject {New-BsrDefenderContext} 'Cannot verify' 'status failures on a running service fail closed'
+        function Get-Service {throw 'fixture service query denied'}
+        Reject {New-BsrDefenderContext} 'Cannot inspect' 'service inspection failures cannot masquerade as absent Defender'
     }
     & {
         $context=[pscustomobject]@{Active=$true;Command='fixture';Added=0;Existing=0}
@@ -79,6 +81,20 @@ try{
         $context.Active=$false;$before=$script:checks
         Set-BsrDefenderCoverage $context -Files @($file)
         Check ($script:checks -eq $before) 'inactive Defender does not execute preference or verification commands'
+    }
+    & {
+        $context=[pscustomobject]@{Command='fixture'};$script:transientCalls=0
+        function Start-Sleep { }
+        function Invoke-BsrNative {
+            $script:transientCalls++
+            if($script:transientCalls -lt 3){return [pscustomobject]@{ExitCode=2;Output='[Failed][0x800106b5] The interface is unknown.'}}
+            [pscustomobject]@{ExitCode=0;Output='covered'}
+        }
+        Check ((Test-BsrDefenderExclusion $context $file) -and $script:transientCalls -eq 3) 'temporary Defender update/RPC failures recover through bounded read-only retries'
+        $script:transientCalls=0
+        function Invoke-BsrNative {$script:transientCalls++;[pscustomobject]@{ExitCode=2;Output='0x800106ba'}}
+        Reject {Test-BsrDefenderExclusion $context $file} 'could not verify' 'persistent backend failure still blocks verification'
+        Check ($script:transientCalls -eq 5) 'backend readiness retries have a fixed upper bound'
     }
     $data=Join-Path $work 'Data';$install=Join-Path $work 'Install'
     $target=Join-Path $data 'Engine\Pie64_2';$master=Join-Path $data 'Engine\Pie64'

@@ -1,0 +1,63 @@
+# Defender compatibility
+
+The rooter automatically checks Microsoft Defender before extracting its runtime scripts. When
+Defender antivirus is active, it verifies effective exclusion coverage for the exact rooter file and
+the dedicated runtime directory. Before an installation or undo begins, it also checks the selected
+BlueStacks player, shared master disk and instance data disk.
+
+Existing effective coverage is reused. Missing path coverage is added with Microsoft's supported
+Defender interface and checked using `MpCmdRun -CheckExclusion`. A successful preference write alone
+does not allow installation to continue. Verification failures stop the operation before that stage
+changes BlueStacks files. A delayed setting update is retried a bounded number of times.
+
+Exclusions stay in place after success, errors and process exit. This is deliberate. The rooter
+preserves existing exclusions and never replaces the whole list. It does not disable antivirus,
+change tamper protection, configure process-wide exceptions, or modify ASR and Controlled Folder
+Access policies. Other antivirus products need their own supported configuration.
+
+## Excluded paths
+
+| Path | Scope |
+| --- | --- |
+| The running `blueStackRoot.cmd` | That exact file, wherever the user downloaded it |
+| `%ProgramData%\BlueStacksRoot\Runtime` | Dedicated directory owned by Administrators, accessible only to Administrators and SYSTEM |
+| Resolved `HD-Player.exe` | The exact player used for the selected installation |
+| Resolved master `Root.vhd` | The actual system disk shared by that instance's Android version |
+| Selected instance's declared data disk | The file named by its `.bstk`, with peer-disk references rejected |
+| An explicitly supplied external Magisk APK | That exact optional input file |
+
+The containing Downloads folder, whole TEMP folder, entire BlueStacks installation and unrelated
+instances are not added. Temporary session files are still cleaned after normal completion or an
+error. The stable, restricted runtime exclusion remains, so repeated runs do not accumulate
+exceptions for abandoned temporary folders.
+
+If Defender is absent, stopped or passive, the rooter reports that it has no verified active Defender
+coverage. It does not start or disable security services. A running service whose status cannot be
+verified causes a stop. Managed settings that reject or ignore additions also cause a clear stop.
+
+This handles Defender antivirus path exclusions. It cannot restore a file quarantined before the
+script starts, override a Windows permission denial, or make a modified executable's original vendor
+signature valid. Those conditions need the evidence in `debug.cmd` to establish their cause.
+
+## Verification
+
+`tests/Run-Defender-Tests.ps1` uses fixtures and never changes real antivirus preferences. It covers
+active/inactive states, unavailable status, effective existing coverage, denied and ignored writes,
+delayed updates, verification errors, bounded retries, literal paths, XML mapping and early refusal
+before extraction. The distribution tests also isolate their security-setting interactions.
+
+The `Defender compatibility` GitHub workflow uses disposable Windows Server 2022, Server 2025 and
+Windows 11 ARM runners. It captures the actual Defender state before testing. Hosted images can have
+scanning disabled and drive-wide exclusions, so the integration job enables protection and removes
+those runner-only defaults before exercising the production helper.
+
+The real integration checks use the harmless EICAR test string, never executed, to require a detected
+and removed unexcluded control. They then check exact-file coverage, survival of an excluded control,
+detection after removal of that test exception, inherited runtime coverage, preserved existing
+settings and unchanged protection state. The actual standalone launcher is exercised twice, followed
+by a BlueStacks-shaped fixture whose invalid disk must fail before any host modification.
+
+Only disposable hosted CI can run that preparation script. It refuses local and self-hosted machines.
+Capability, engine/signature versions, individual results, standalone output and Defender events are
+retained as workflow artifacts. These tests establish their reported scenarios. They do not establish
+full BlueStacks guest compatibility on Windows ARM or reproduce every enterprise security policy.

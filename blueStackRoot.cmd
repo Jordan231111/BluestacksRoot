@@ -44304,14 +44304,21 @@ function Remove-BsrRuntimeSession([string]$Path,[string]$RuntimeRoot) {
 }
 
 function Get-BsrDefenderState {
-    $service=Get-Service -Name WinDefend -ErrorAction SilentlyContinue
+    try{$service=Get-Service -Name WinDefend -ErrorAction Stop}
+    catch{
+        if($_.FullyQualifiedErrorId -notlike 'NoServiceFoundForGivenName*'){
+            throw "Cannot inspect the Defender service: $($_.Exception.Message)"
+        }
+        $service=$null
+    }
     if(-not $service){return [pscustomobject]@{Active=$false;Reason='Microsoft Defender is not installed.';Status=$null}}
     if($service.Status -eq 'Stopped'){
+        if($service.StartType -eq 'Automatic'){throw 'Microsoft Defender is Stopped during automatic service startup. Retry after its service has settled.'}
         return [pscustomobject]@{Active=$false;Reason='Microsoft Defender is not running. Defender exclusion coverage is not active.';Status=$null}
     }
     if($service.Status -ne 'Running'){throw "Microsoft Defender is $($service.Status). Retry after its service has settled."}
     try{$status=Get-MpComputerStatus -ErrorAction Stop}
-    catch{throw "Cannot verify the running Defender service: $($_.Exception.Message)"}
+    catch{throw "Cannot verify the running Defender service [$($_.FullyQualifiedErrorId)]: $($_.Exception.Message)"}
     if(-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled){
         return [pscustomobject]@{Active=$false;Reason="Microsoft Defender antivirus is inactive ($($status.AMRunningMode)). Other security products are not configured by this tool.";Status=$status}
     }
@@ -44320,6 +44327,11 @@ function Get-BsrDefenderState {
 
 function Get-BsrDefenderCommand {
     $candidates=New-Object System.Collections.Generic.List[string]
+    $servicePath=(Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDefend' -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+    if($servicePath){
+        $serviceExe=Get-ExePathFromCommand $servicePath
+        if($serviceExe){$candidates.Add((Join-Path (Split-Path -Parent $serviceExe) 'MpCmdRun.exe'))}
+    }
     $location=(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows Defender' -Name InstallLocation -ErrorAction SilentlyContinue).InstallLocation
     $platform=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows Defender\Platform'
     if(Test-Path -LiteralPath $platform){
@@ -44344,14 +44356,25 @@ function Get-BsrDefenderCommand {
 }
 
 function New-BsrDefenderContext {
-    $state=Get-BsrDefenderState
+    for($attempt=0;$attempt -lt 5;$attempt++){
+        try{$state=Get-BsrDefenderState;break}
+        catch{
+            if($attempt -eq 4 -or $_.ToString() -notmatch '0x80041013|0x800106b[5a]|0x800706ba|Defender is (?:StartPending|StopPending|Stopped during automatic)'){throw}
+            if($attempt -eq 0){Write-Host '[*] Waiting briefly for Defender to finish starting or updating...' -ForegroundColor DarkGray}
+            Start-Sleep -Seconds 1
+        }
+    }
     $command=$null
     if($state.Active){$command=Get-BsrDefenderCommand}
     [pscustomobject]@{Active=$state.Active;Reason=$state.Reason;Command=$command;Added=0;Existing=0}
 }
 
 function Test-BsrDefenderExclusion($Context,[string]$Path) {
-    $result=Invoke-BsrNative $Context.Command @('-CheckExclusion','-Path',$Path) 30
+    for($attempt=0;$attempt -lt 5;$attempt++){
+        $result=Invoke-BsrNative $Context.Command @('-CheckExclusion','-Path',$Path) 30
+        if($result.ExitCode -in @(0,1) -or $result.Output -notmatch '0x800106b[5a]|0x800706ba' -or $attempt -eq 4){break}
+        Start-Sleep -Seconds 1
+    }
     if($result.ExitCode -eq 0){return $true}
     if($result.ExitCode -eq 1){return $false}
     throw "Defender could not verify exclusion coverage (exit $($result.ExitCode)): $($result.Output)"

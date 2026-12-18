@@ -57,7 +57,23 @@ try{
         Remove-MpPreference -ExclusionProcess $entry -ErrorAction Stop
     }
     try{Update-MpSignature -ErrorAction Stop}catch{Write-Warning "Signature update unavailable: $($_.Exception.Message)"}
-    $active=Get-MpComputerStatus
+    # Definition/platform updates can restart the service and CIM provider.
+    # Require both status and the verification endpoint to settle afterward.
+    $ready=$false;$lastReadinessError=''
+    for($attempt=0;$attempt -lt 60;$attempt++){
+        try{
+            $active=Get-MpComputerStatus -ErrorAction Stop
+            $context=New-BsrDefenderContext
+            if($active.AntivirusEnabled -and $active.RealTimeProtectionEnabled -and $context.Active){
+                $probe=Join-Path $testRoot 'readiness.txt'
+                [IO.File]::WriteAllText($probe,'readiness probe')
+                $null=Test-BsrDefenderExclusion $context $probe
+                $ready=$true;break
+            }
+        }catch{$lastReadinessError=$_.Exception.Message}
+        Start-Sleep -Seconds 2
+    }
+    if(-not $ready){throw "Defender did not become ready after CI setup: $lastReadinessError"}
     $active | Select-Object AMProductVersion,AMEngineVersion,AntivirusSignatureVersion,AntivirusSignatureLastUpdated,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,IsTamperProtected |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'active-status.json') -Encoding UTF8
     Assert-BsrCi ($active.AntivirusEnabled -and $active.RealTimeProtectionEnabled) 'real Defender antivirus and real-time scanning are active'
@@ -93,7 +109,12 @@ try{
     # Remove only this test-file entry to prove the retained bytes are actually
     # detectable and were not merely skipped because the engine was inactive.
     Remove-MpPreference -ExclusionPath $protectedFile -ErrorAction Stop
-    Assert-BsrCi (-not (Test-BsrDefenderExclusion $context $protectedFile)) 'test removal makes the same file eligible for scanning'
+    $removed=$false
+    for($attempt=0;$attempt -lt 20;$attempt++){
+        if(-not (Test-BsrDefenderExclusion $context $protectedFile)){$removed=$true;break}
+        Start-Sleep -Milliseconds 500
+    }
+    Assert-BsrCi $removed 'test removal makes the same file eligible for scanning'
     try{Start-MpScan -ScanType CustomScan -ScanPath $protectedFile -ErrorAction Stop}catch{Write-Output "Control scan result: $($_.Exception.Message)"}
     for($attempt=0;$attempt -lt 30;$attempt++){
         if(@(Get-BsrCiDetection $protectedFile).Count -gt 0 -and -not [IO.File]::Exists($protectedFile)){break}
@@ -188,10 +209,12 @@ try{
     $_ | Out-String | Set-Content -LiteralPath (Join-Path $evidence 'failure.txt') -Encoding UTF8
     throw
 }finally{
-    Get-MpComputerStatus | Select-Object AMProductVersion,AntivirusSignatureVersion,AntivirusEnabled,RealTimeProtectionEnabled,IsTamperProtected |
-        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'final-status.json') -Encoding UTF8
-    Get-MpPreference | Select-Object ExclusionPath,ExclusionProcess,ExclusionExtension,DisableRealtimeMonitoring,DisableBehaviorMonitoring,DisableIOAVProtection,DisableScriptScanning |
-        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'final-preferences.json') -Encoding UTF8
-    Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';StartTime=(Get-Date).AddMinutes(-25)} -ErrorAction SilentlyContinue |
-        Select-Object TimeCreated,Id,Message | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'events.json') -Encoding UTF8
+    try{Get-MpComputerStatus | Select-Object AMProductVersion,AntivirusSignatureVersion,AntivirusEnabled,RealTimeProtectionEnabled,IsTamperProtected |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'final-status.json') -Encoding UTF8}catch{Write-Warning $_.Exception.Message}
+    try{Get-MpPreference | Select-Object ExclusionPath,ExclusionProcess,ExclusionExtension,DisableRealtimeMonitoring,DisableBehaviorMonitoring,DisableIOAVProtection,DisableScriptScanning |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'final-preferences.json') -Encoding UTF8}catch{Write-Warning $_.Exception.Message}
+    try{Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';StartTime=(Get-Date).AddMinutes(-25)} -ErrorAction Stop |
+        Select-Object TimeCreated,Id,Message | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'events.json') -Encoding UTF8}catch{Write-Warning $_.Exception.Message}
+    $mpLog=Join-Path $env:TEMP 'MpCmdRun.log'
+    if(Test-Path -LiteralPath $mpLog){Get-Content -LiteralPath $mpLog -Tail 300 | Set-Content -LiteralPath (Join-Path $evidence 'MpCmdRun-tail.log') -Encoding UTF8}
 }
