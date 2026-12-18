@@ -24,26 +24,63 @@ function Say([string]$Message, [string]$Color='Gray') { Write-Host (Redact-UserP
 
 $configPath = Join-Path $homeDir 'bluestacksconfig.txt'
 $script:customPath = if (Test-Path -LiteralPath $configPath) { ([IO.File]::ReadAllText($configPath)).Trim() } else { '' }
-$script:installDir = ''; $script:dataDir = ''; $userDef = ''
-$records = @(Get-RegBlueStacksRecords)
-if ($records.Count -eq 1) {
-    $script:installDir = $records[0].InstallDir
-    $script:dataDir = $records[0].DataDir
-    $userDef = $records[0].UserDefinedDir
+
+function Update-LauncherLayout {
+    # Use the same read-only discovery as the engine. An uninstall entry and
+    # the product key can describe one installation. Never count raw records.
+    try {
+        $layout = Resolve-BsrLayout -CustomPath $script:customPath
+    } catch {
+        # A missing or ambiguous pair must leave option 8 available. Retain
+        # only a validated manual selection, never half of the previous pair.
+        $layout = $null
+        if ($script:customPath) {
+            try {
+                $layout = [pscustomobject]@{
+                    Install = Get-InstallRootFromPath $script:customPath
+                    Data = Get-DataRootFromPath $script:customPath
+                }
+            } catch { } # A hand-edited path can contain invalid characters.
+        }
+    }
+    $script:installDir = [string]$layout.Install
+    $script:dataDir = [string]$layout.Data
 }
-$customInstall = Get-InstallRootFromPath $customPath
-$customData = Get-DataRootFromPath $customPath
-if ($customInstall) { $script:installDir = $customInstall }
-if ($customData) { $script:dataDir = $customData }
+
+function Set-LauncherCustomPath([string]$Path) {
+    $savedPath = Normalize-DiscoveryPath $Path
+    if (-not (Get-InstallRootFromPath $savedPath) -and -not (Get-DataRootFromPath $savedPath)) {
+        throw 'That path is not a BlueStacks install or data folder.'
+    }
+    Write-BsrTextFile $configPath $savedPath
+    $script:customPath = $savedPath
+    Update-LauncherLayout
+}
+
+Update-LauncherLayout
 $script:scriptsDir = $null
 $script:enginePath = $null
 $script:magiskPath = $null
 $script:defenderProtection = $null
+function Remove-LauncherScripts {
+    if (-not $script:scriptsDir) { return }
+    $resolved=[IO.Path]::GetFullPath($script:scriptsDir)
+    if($script:defenderProtection){
+        Remove-BsrRuntimeSession $resolved $script:defenderProtection.RuntimeRoot
+    } elseif ((Test-SamePath ([IO.Path]::GetDirectoryName($resolved)) ([IO.Path]::GetTempPath())) -and
+              [IO.Path]::GetFileName($resolved) -match '^bsr_launcher_[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
+    }
+    $script:scriptsDir=$null; $script:enginePath=$null; $script:magiskPath=$null
+}
+
 function Initialize-LauncherScripts {
     if($script:defenderProtection){
         Set-BsrDefenderCoverage $script:defenderProtection.Context -Files @($selfPath) -RuntimeRoot $script:defenderProtection.RuntimeRoot
     }
-    if ($script:enginePath -and (Test-Path -LiteralPath $script:enginePath)) { return }
+    if ([IO.File]::Exists($script:enginePath) -and [IO.File]::Exists($script:magiskPath)) { return }
+    # Do not lose the only reference to a partial session on retry.
+    Remove-LauncherScripts
     if($script:defenderProtection){
         $script:scriptsDir=New-BsrRuntimeSession $script:defenderProtection.RuntimeRoot 'launcher'
     }else{
@@ -67,7 +104,7 @@ function Initialize-LauncherScripts {
 function Resolve-LauncherPaths([string]$Base) {
     Initialize-LauncherScripts
     $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$script:enginePath,'-Action','Resolve','-Base',$Base,'-SelfPath',$selfPath)
-    foreach ($pair in @(@('-InstallDir',$script:installDir),@('-DataDir',$script:dataDir),@('-UserDef',$userDef),@('-CustomPath',$script:customPath))) {
+    foreach ($pair in @(@('-InstallDir',$script:installDir),@('-DataDir',$script:dataDir),@('-CustomPath',$script:customPath))) {
         if ($pair[1]) { $arguments += $pair }
     }
     $result = Invoke-BsrNative 'powershell.exe' $arguments 120
@@ -88,76 +125,175 @@ function Resolve-LauncherPaths([string]$Base) {
     return $paths
 }
 
+function Initialize-LauncherWindow {
+    # Only size a dedicated Explorer-launched console. Windows Terminal owns
+    # its outer window, which may also contain unrelated tabs and panes.
+    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected -or $env:WT_SESSION -or $env:TERM_PROGRAM) { return }
+    try {
+        $parentId = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -Property ParentProcessId).ParentProcessId
+        $shell = Get-CimInstance Win32_Process -Filter "ProcessId=$parentId AND Name='cmd.exe'" -Property ParentProcessId,CommandLine
+        if (-not $shell -or $shell.CommandLine -notmatch '\s/c\s' -or
+            (Get-Process -Id $shell.ParentProcessId).ProcessName -ne 'explorer') { return }
+        $cols=[int][Math]::Floor([Console]::LargestWindowWidth * 0.8)
+        $rows=[int][Math]::Floor([Console]::LargestWindowHeight * 0.8)
+        if ($cols -ge 40 -and $rows -ge 18) { [Console]::SetWindowSize($cols,$rows) }
+    } catch { } # Some hosts only support reading the current viewport.
+}
+
 function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
     try { Clear-Host } catch { }
-    # Console cells already reflect the host's font size / Windows DPI. Read
-    # the visible viewport on every redraw; never force a window or font size.
     if ($Width -le 0) { try { $Width=[Console]::WindowWidth } catch { } }
     if ($Height -le 0) { try { $Height=[Console]::WindowHeight } catch { } }
     if ($Width -le 0) { $Width=80 }
     if ($Height -le 0) { $Height=25 }
-    $boxWidth=[Math]::Min(82,[Math]::Max(1,$Width-2))
-    $pad=' '*[Math]::Max(0,[int][Math]::Floor(($Width-$boxWidth-1)/2))
-    $indent=' '*[Math]::Min(2,[Math]::Max(0,$boxWidth-1))
-    $contentWidth=[Math]::Max(1,$boxWidth-$indent.Length)
-    $columns=$Width -ge 62
-    $compact=($columns -and $Height -lt 24) -or (-not $columns -and $Height -lt 30)
-    function Rule { Write-Host ($pad+([string][char]0x2500)*$boxWidth) -ForegroundColor DarkCyan }
-    function Cut($value) {
-        if (-not $value) { return '(not detected)' }
-        $value=Redact-UserPath $value
-        $limit=[Math]::Max(4,$contentWidth-10)
-        if ($value.Length -gt $limit) { return '...'+$value.Substring($value.Length-($limit-3)) }
-        return $value
-    }
-    function Row([string]$left,[string]$right='', [string]$color='Gray') {
-        if ($columns -and $right) { $left=$left.PadRight(28)+$right; $right='' }
-        foreach ($text in @($left,$right)) {
-            if (-not $text) { continue }
-            while ($text.Length -gt $contentWidth) {
-                $end=$text.LastIndexOf(' ',$contentWidth)
-                if ($end -le 0) { $end=$contentWidth }
-                Write-Host ($pad+$indent+$text.Substring(0,$end).TrimEnd()) -ForegroundColor $color
-                $text=$text.Substring($end).TrimStart()
+
+    # Keep a spare column so writing the right edge never wraps the console.
+    $box=[Math]::Max(1,[Math]::Min($Width-1,[Math]::Min(100,[Math]::Max(72,[int]($Width*0.8)))))
+    $wide=$Width -ge 62
+    $compact=($wide -and $Height -lt 20) -or (-not $wide -and $Height -lt 25) -or ($Width -lt 40 -and $Height -lt 36)
+    $frame=$Width -ge 40 -and -not $compact
+    $inset=if($frame){3}elseif($Width -ge 40){2}else{0}
+    $inner=$box-2*$inset
+    $pad=' '*[Math]::Max(0,[int][Math]::Floor(($Width-$box-1)/2))
+    $edge=if($frame){[string][char]0x2502}else{''}
+    $prefix=$pad+$edge+(' '*($inset-$edge.Length))
+    $suffix=(' '*($inset-$edge.Length))+$edge
+    $split=[int][Math]::Floor(($inner-5)/2)
+    $shortTable=-not $wide -and ($Height -lt 15 -or ($inner -lt 33 -and $Height -lt 20))
+    $rules=if($wide){$Height -ge 13}else{$Height -ge 18 -and -not $shortTable -and ($inner -ge 33 -or $Height -ge 22)}
+    $rows=New-Object System.Collections.Generic.List[object]
+
+    function Rule([int]$Left=0x251c,[int]$Right=0x2524,[int]$Join=0) {
+        $bar=([string][char]0x2500)*$box
+        if ($frame) {
+            $bar=[string][char]$Left+$bar.Substring(1,$box-2)+[char]$Right
+            if ($Join) {
+                $at=$inset+$split+2
+                $bar=$bar.Remove($at,1).Insert($at,[char]$Join)
             }
-            if ($text) { Write-Host ($pad+$indent+$text) -ForegroundColor $color }
         }
+        $rows.Add(@{Rule=$bar})
     }
-    if (-not $compact) { Write-Host '' }
-    Row '>> blueStackRoot <<' '' Cyan
-    if (-not $compact) { Row ('Made with '+[char]0x2665+' by Nyxane') '' DarkGray }
+    function Line([string]$Text='', [string]$Color='Gray', [string]$Right='', [string]$Other='Gray', [switch]$Pair, [switch]$Footer) {
+        # Long English labels wrap at spaces. Paths are clipped separately.
+        while($Text.Length -gt $inner){
+            $end=$Text.LastIndexOf(' ',$inner)
+            if($end -le 0){$end=$inner}
+            $rows.Add(@{Text=$Text.Substring(0,$end);Color=$Color;Footer=$Footer})
+            $Text=$Text.Substring($end).TrimStart()
+        }
+        $rows.Add(@{Text=$Text;Color=$Color;Right=$Right;Other=$Other;Pair=$Pair;Footer=$Footer})
+    }
+    function PathLine([string]$Label,[string]$Value) {
+        if(-not $Value){$Value='(use option 8)'}
+        $value=Redact-UserPath $Value
+        $room=[Math]::Max(1,$inner-$Label.Length)
+        if($value.Length -gt $room -and $room -gt 4){
+            $head=if($room -ge 12){$value.Substring(0,3)}else{''}
+            $value=$head+'...'+$value.Substring($value.Length-$room+3+$head.Length)
+        }
+        Line ($Label+$value)
+    }
+    if ($frame) { Rule 0x250c 0x2510 }
+    $title='>> blueStackRoot <<'
+    $author='Made with '+[char]0x2665+' by Nyxane'
+    if (-not $compact -and $inner -ge $title.Length+$author.Length+2) {
+        Line $title Cyan $author DarkGray
+    } elseif ($Height -ge 11) {
+        Line $title Cyan
+        if (-not $compact) { Line $author DarkGray }
+    }
     if ($script:defenderProtection) {
-        if ($script:defenderProtection.Context.Active) { Row 'Defender exclusions stay in place' '' Yellow }
-        else { Row 'Defender exclusions skipped' '' Yellow }
+        if ($script:defenderProtection.Context.Active) { Line 'Defender exclusions stay in place' Yellow }
+        else { Line 'Defender exclusions skipped' Yellow }
     }
-    Rule
-    if (-not $compact -or $Height -ge 20) {
-        Row ('DataDir : '+(Cut $script:dataDir))
-        Row ('Install : '+(Cut $script:installDir))
-    }
-    if (-not $compact) { Row 'Root    : Magisk Delta (Kitsune) - automated'; Rule }
-    if ($columns) {
-        Row 'ROOT (apply)' 'UNROOT (undo)'
-        Row '1  Android 9  Pie64' '4  Android 9  Pie64'
-        Row '2  Android 11 Rvc64' '5  Android 11 Rvc64'
-        Row '3  Android 13 Tiramisu64' '6  Android 13 Tiramisu64'
-    } else {
-        Row 'ROOT (apply)'
-        Row '1  Android 9  Pie64'
-        Row '2  Android 11 Rvc64'
-        Row '3  Android 13 Tiramisu64'
-        Row 'UNROOT (undo)'
-        Row '4  Android 9  Pie64'
-        Row '5  Android 11 Rvc64'
-        Row '6  Android 13 Tiramisu64'
-    }
-    Row '7  Full host scrub (pick version)'
     if (-not $compact) { Rule }
-    Row '8  Set custom path' '0  Exit'
-    Rule
-    if (-not $compact) {
-        Row 'Every version installs Magisk as the final root; undo removes it.'
-        Write-Host ''
+    PathLine 'DataDir : ' $script:dataDir
+    PathLine 'Install : ' $script:installDir
+    if (-not $compact) { Line 'Root    : Magisk Delta (Kitsune) - automated' }
+    if ($rules) { Rule -Join $(if($wide){0x252c}else{0}) }
+    $versions=@('Android 9  Pie64','Android 11 Rvc64','Android 13 Tiramisu64')
+    if ($shortTable) {
+        # Both actions for each Android version still fit in a 20-column pane.
+        Line 'Android ROOT UNROOT' Cyan
+        Line '    9     1     4'
+        Line '   11     2     5'
+        Line '   13     3     6'
+    } elseif ($wide) {
+        Line 'ROOT (apply)' Green 'UNROOT (undo)' Cyan -Pair
+        for($i=0;$i -lt 3;$i++){ Line ("$($i+1)  "+$versions[$i]) Gray ("$($i+4)  "+$versions[$i]) Gray -Pair }
+    } else {
+        Line 'ROOT (apply)' Green
+        for($i=0;$i -lt 3;$i++){ Line ("$($i+1)  "+$versions[$i]) }
+        Line 'UNROOT (undo)' Cyan
+        for($i=0;$i -lt 3;$i++){ Line ("$($i+4)  "+$versions[$i]) }
+    }
+    if ($rules) { Rule -Join $(if($wide){0x2534}else{0}) }
+    if ($shortTable -and $inner -lt 33) { Line '7  Full host scrub' }
+    else { Line '7  Full host scrub (pick version)' }
+    if ($inner -ge 29) { Line '8  Set custom path' Gray '0  Exit' Gray }
+    else { Line '8  Set custom path'; Line '0  Exit' }
+    if ($frame) { Rule 0x2514 0x2518 }
+    if (-not $compact) { Line 'Every version installs Magisk as the final root; undo removes it.' DarkGray -Footer }
+
+    function Write-Cell([string]$Value,[string]$Color,[string]$KeyColor) {
+        if ($Value -cmatch '^[0-9]  ') {
+            Write-Host $Value[0] -NoNewline -ForegroundColor $KeyColor
+            $Value=$Value.Substring(1)
+        }
+        Write-Host $Value -NoNewline -ForegroundColor $Color
+    }
+    $margin=[Math]::Max(0,[int][Math]::Floor(($Height-$rows.Count-2)/2))
+    for($i=0;$i -lt $margin;$i++){Write-Host ''}
+    foreach ($row in $rows) {
+        if ($row.Rule) { Write-Host ($pad+$row.Rule) -ForegroundColor DarkCyan; continue }
+        $left=$row.Text
+        $tail=$suffix
+        $start=$prefix
+        if ($row.Footer -and $frame) {
+            $start=$pad+'   '; $tail=''
+        }
+        Write-Host $start -NoNewline -ForegroundColor DarkCyan
+        if ($row.Pair) {
+            Write-Cell $left.PadRight($split) $row.Color Green
+            $divider=if($frame){'  '+$edge+'  '}else{'     '}
+            Write-Host $divider -NoNewline -ForegroundColor DarkCyan
+            Write-Cell $row.Right.PadRight($inner-$split-5) $row.Other Cyan
+        } elseif ($row.Right) {
+            Write-Cell $left.PadRight($inner-$row.Right.Length) $row.Color Cyan
+            Write-Cell $row.Right $row.Other Cyan
+        } else {
+            Write-Cell $left.PadRight($inner) $row.Color $(if($left -like '7  *'){'Yellow'}else{'Cyan'})
+        }
+        Write-Host $tail -ForegroundColor DarkCyan
+    }
+    if ($Height -gt $margin+$rows.Count+2) { Write-Host '' }
+    $prompt=if($inner -ge 18){'Enter option > '}else{'> '}
+    Write-Host ($pad+(' '*$inset)+$prompt) -NoNewline -ForegroundColor Cyan
+}
+
+function Read-LauncherChoice {
+    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
+        Show-LauncherMenu
+        return Read-Host
+    }
+    $choice=''; $width=-1; $height=-1
+    while ($true) {
+        if ($width -ne [Console]::WindowWidth -or $height -ne [Console]::WindowHeight) {
+            $width=[Console]::WindowWidth; $height=[Console]::WindowHeight
+            Show-LauncherMenu $width $height
+            Write-Host $choice -NoNewline
+        }
+        if (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 100; continue }
+        $key=[Console]::ReadKey($true)
+        if ($key.Key -eq 'Enter') { Write-Host ''; return $choice }
+        if ($key.Key -in 'Escape','Backspace') { $choice=''; $width=-1; continue }
+        if (-not [char]::IsControl($key.KeyChar) -and $choice.Length -lt 2) {
+            # Extra input must not be truncated to a valid destructive choice.
+            $digit=if($key.KeyChar -cmatch '^[0-9]$'){[string]$key.KeyChar}else{'?'}
+            $choice+=$digit
+            Write-Host $digit -NoNewline
+        }
     }
 }
 
@@ -196,9 +332,9 @@ if ($MyInvocation.InvocationName -ne '.') {
     try {
         # Establish effective coverage before extracting or starting payloads.
         $script:defenderProtection=Initialize-BsrDefenderProtection $selfPath
+        Initialize-LauncherWindow
         while ($true) {
-            Show-LauncherMenu
-            $choice=Read-Host '  Enter option > '
+            $choice=Read-LauncherChoice
             if ($null -eq $choice -or $choice -eq '0' -or ([Console]::IsInputRedirected -and $choice -eq '')) { break }
             try {
                 switch -Exact ($choice.Trim()) {
@@ -217,13 +353,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                     '8' {
                         $path=Read-Host 'BlueStacks install folder (HD-Player.exe + HD-Adb.exe) or data folder (bluestacks.conf)'
                         if ($path) {
-                            $newInstall=Get-InstallRootFromPath $path; $newData=Get-DataRootFromPath $path
-                            if (-not $newInstall -and -not $newData) { throw 'That path is not a BlueStacks install or data folder.' }
-                            $savedPath=Normalize-DiscoveryPath $path
-                            Write-BsrTextFile $configPath $savedPath
-                            $script:customPath=$savedPath
-                            if ($newInstall) { $script:installDir=$newInstall }
-                            if ($newData) { $script:dataDir=$newData }
+                            Set-LauncherCustomPath $path
                             Say 'Saved to bluestacksconfig.txt.' Green
                         }
                     }
@@ -238,17 +368,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         if(-not [Console]::IsInputRedirected){[void](Read-Host 'Press Enter to close')}
     }
     finally {
-        if ($scriptsDir) {
-            $resolved=[IO.Path]::GetFullPath($scriptsDir)
-            $parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\'
-            if($script:defenderProtection){
-                try{Remove-BsrRuntimeSession $resolved $script:defenderProtection.RuntimeRoot}
-                catch{Say "[!] Runtime cleanup failed: $($_.Exception.Message)" Yellow;$menuExitCode=1}
-            }elseif ($resolved.StartsWith($parent,[StringComparison]::OrdinalIgnoreCase) -and
-                [IO.Path]::GetFileName($resolved) -match '^bsr_launcher_[a-f0-9]{32}$') {
-                Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
-            }
-        }
+        try{Remove-LauncherScripts}
+        catch{Say "[!] Runtime cleanup failed: $($_.Exception.Message)" Yellow;$menuExitCode=1}
     }
     exit $menuExitCode
 }

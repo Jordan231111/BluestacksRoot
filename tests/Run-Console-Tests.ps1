@@ -34,6 +34,7 @@ public static class BsrConsoleTest {
         . ([scriptblock]::Create((Get-BsrEmbeddedText ([IO.File]::ReadAllBytes($env:BSR_SELF)) 'LAUNCHER')))
         $script:installDir='C:\Games\'+('Long install folder\'*8)
         $script:dataDir='C:\Users\PrivateName\'+('Long data folder\'*8)
+        $script:defenderProtection=[pscustomobject]@{Context=[pscustomobject]@{Active=$true}}
         $results=New-Object System.Collections.Generic.List[object]
         foreach($pixels in @(16,20,24,28,32,40,48)) {
             [Console]::SetWindowSize(40,16)
@@ -45,7 +46,6 @@ public static class BsrConsoleTest {
                 [Console]::SetBufferSize($width,[Math]::Max(100,$height))
                 [Console]::SetWindowSize($width,$height)
                 Show-LauncherMenu
-                Write-Host '  Enter option > : ' -NoNewline
                 $cursor=[Console]::CursorTop
                 $rectangle=New-Object Management.Automation.Host.Rectangle(0,0,($width-1),($height-1))
                 $buffer=$Host.UI.RawUI.GetBufferContents($rectangle)
@@ -59,7 +59,7 @@ public static class BsrConsoleTest {
                 }
                 $text=$lines -join "`n"
                 $ok=$cursor -lt $height -and $text -notmatch 'PrivateName'
-                foreach($action in @('1  Android 9','2  Android 11','3  Android 13','4  Android 9','5  Android 11','6  Android 13','7  Full host scrub','8  Set custom path','0  Exit','Enter option >')) {
+                foreach($action in @('DataDir :','Install :','Defender exclusions','1  Android 9','2  Android 11','3  Android 13','4  Android 9','5  Android 11','6  Android 13','7  Full host scrub','8  Set custom path','0  Exit','Enter option >')) {
                     if(-not $text.Contains($action)){$ok=$false}
                 }
                 $results.Add([pscustomobject]@{FontPixels=$pixels;Width=$width;Height=$height;CursorRow=$cursor;Pass=$ok;Text=$text})

@@ -39,6 +39,26 @@ try {
     Write-BsrDiskRegion $carve $disk 512 1024
     Check ((Get-FileHash -LiteralPath $disk).Hash -eq $before) 'aligned region copy round-trips byte-for-byte'
 
+    # A zero first block, data at both edges of a block, and a short zero
+    # tail exercise seeks, buffer reuse, clipping and the final logical length.
+    $mixed=Join-Path $work 'mixed.bin'
+    $bytes=New-Object byte[] (18MB+512)
+    $bytes[2MB]=33; $bytes[4MB-1]=44; $bytes[16MB+13]=55
+    [IO.File]::WriteAllBytes($mixed,$bytes)
+    $expectedHash=Get-BsrFileHash $mixed
+    [IO.File]::WriteAllBytes($carve,([byte[]](99,98,97)))
+    Copy-BsrDiskRegion $mixed 0 $bytes.Length $carve
+    Check ((Get-BsrFileHash $carve) -ceq $expectedHash) 'scratch image preserves mixed data and the exact zero tail'
+    if($LiveDisks -and (Get-Volume -FilePath $carve).FileSystem -eq 'NTFS'){
+        Check ([bool]((Get-Item -LiteralPath $carve).Attributes -band [IO.FileAttributes]::SparseFile)) 'NTFS scratch image is sparse'
+    }
+    Expect-Failure {Copy-BsrDiskRegion $mixed 0 ($bytes.Length+512) $carve} 'Short disk read' 'a short source is never extended to look like a complete sparse image'
+    & {
+        function Enable-BsrSparseImage {return $false}
+        Copy-BsrDiskRegion $mixed 0 $bytes.Length $carve
+        Check ((Get-BsrFileHash $carve) -ceq $expectedHash) 'hosts without sparse support use the original byte-identical copy'
+    }
+
     & {
         $image=@{ImagePath=$disk;StorageType='VHD'}
         $current=@{Attached=$true;Number=7}

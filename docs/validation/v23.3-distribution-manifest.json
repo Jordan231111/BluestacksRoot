@@ -1,0 +1,131 @@
+{
+  "SchemaVersion": 1,
+  "Assessment": "Integrity inventory only; no antivirus verdict",
+  "Files": [
+    {
+      "Name": "blueStackRoot.cmd",
+      "Bytes": 21455115,
+      "SHA256": "c6e162334e4fa636b4a0ec00a7a4838cc09405ee1d4bba656fc245b49d59b9b7"
+    },
+    {
+      "Name": "debug.cmd",
+      "Bytes": 107289,
+      "SHA256": "937f98d82f45d10819b5ebec0c46b4d579f5bb719d040bfb9999df3737f82380"
+    }
+  ],
+  "Payloads": [
+    {
+      "Name": "APK",
+      "Representation": "base64 decoded",
+      "Bytes": 12574128,
+      "SHA256": "fac319d2de262fcfff1684e13e1a5c61c486d2a773a7a8ffcfdbfe6f763a7fd4"
+    },
+    {
+      "Name": "DFS",
+      "Representation": "base64 decoded",
+      "Bytes": 2439653,
+      "SHA256": "008b6006e766d2591c8c7db7bf6d6a0a4b9cd6116b9a8e2737151828eb577632"
+    },
+    {
+      "Name": "DFS/cygblkid-1.dll",
+      "Representation": "archive member",
+      "Bytes": 292883,
+      "SHA256": "876bff927ac5f50be592153599f2a24b3eac7d857ae208294580325aadcdf6a1",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/cygcom_err-2.dll",
+      "Representation": "archive member",
+      "Bytes": 12819,
+      "SHA256": "00ae02a58608150cd8769e63516107e48536405b39034c906740bdc2594fced5",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/cyge2p-2.dll",
+      "Representation": "archive member",
+      "Bytes": 29715,
+      "SHA256": "78ac95572cfc877698bb0b5387b01923bf6e5681b3c6bd8335bec1e54a595389",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/cygext2fs-2.dll",
+      "Representation": "archive member",
+      "Bytes": 281619,
+      "SHA256": "b958e08a0c03bb5c48905f2360e97bac82379ea038efc946490bc9d91bb34778",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/cyggcc_s-seh-1.dll",
+      "Representation": "archive member",
+      "Bytes": 145408,
+      "SHA256": "87b7000baf7c43c2118665787ff4933842dfd7e2e755b1a262acd178cfea3082",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/cygiconv-2.dll",
+      "Representation": "archive member",
+      "Bytes": 1104915,
+      "SHA256": "ef60ac449ec718c1724bad21c9e0c9904659ada9644f3ac7ea8ad5d5b8d8140e",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/cygintl-8.dll",
+      "Representation": "archive member",
+      "Bytes": 201747,
+      "SHA256": "898d8279da22f88fad04ee2ed9a82572a6bc6b425893849bcb8ecac76148fe48",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/cygss-2.dll",
+      "Representation": "archive member",
+      "Bytes": 22547,
+      "SHA256": "ebffb56beb6059cb3970c288e157ada1168079e6825bf438c16a451f67051720",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/cyguuid-1.dll",
+      "Representation": "archive member",
+      "Bytes": 28179,
+      "SHA256": "9abd4a72f3144c9aa9d7b61bf4d57794859434067d93ac998eecf911bcfe6b47",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/cygwin1.dll",
+      "Representation": "archive member",
+      "Bytes": 3167285,
+      "SHA256": "d5562774ec1475bd1dab84c5249b273e60cc53e6aa968981414a4d6a3f8e2bfd",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "DFS/debugfs.exe",
+      "Representation": "archive member",
+      "Bytes": 181779,
+      "SHA256": "cb2228400b88b60e685d7ca8815b7f3d7773aeb53f2943586545b66568dd745a",
+      "Authenticode": "NotSigned"
+    },
+    {
+      "Name": "BSRSU",
+      "Representation": "base64 decoded",
+      "Bytes": 1820,
+      "SHA256": "c4901ed7deea2599753042201a3b79a0d265170ad3b6793535daf8801ad95974"
+    },
+    {
+      "Name": "BSRSU",
+      "Representation": "gzip expanded",
+      "Bytes": 4968,
+      "SHA256": "7eb6380ee26ce0b68d9f3f23ac04f50e0dfdd49359ef17d1a4978be1795913dd"
+    },
+    {
+      "Name": "SU",
+      "Representation": "base64 decoded",
+      "Bytes": 859776,
+      "SHA256": "143f50a2a5abaf8dff979996e72f6b911262d5fc962b70a86b764e376528b9c1"
+    },
+    {
+      "Name": "SU",
+      "Representation": "gzip expanded",
+      "Bytes": 2012872,
+      "SHA256": "185106357cfc0d1db4b8efb033de863f437850437e0ef6b62630c05f291b4902"
+    }
+  ]
+}

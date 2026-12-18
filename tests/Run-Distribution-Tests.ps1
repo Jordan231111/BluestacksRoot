@@ -75,7 +75,14 @@ try{
     if($isAdmin){
         # Exercise the real batch entry point without modifying the developer's
         # antivirus preferences. Real Defender is tested on disposable CI hosts.
-        $fixtureProtection=$protection+"`nfunction Initialize-BsrDefenderProtection { return `$null }`n"
+        $fixtureProtection=$protection+"`n"+@'
+function Initialize-BsrDefenderProtection { return $null }
+function Get-RegBlueStacksRecords {
+    $dir=Join-Path $homeDir 'Install [custom]'
+    [pscustomobject]@{InstallDir=$dir;DataDir=(Join-Path $homeDir 'Data [custom]\Engine')}
+    [pscustomobject]@{InstallDir=$dir;DataDir=$null}
+}
+'@+"`n"
         [IO.File]::WriteAllBytes($cmdFile,(Set-BsrEmbeddedBlock ([IO.File]::ReadAllBytes($cmdFile)) 'DEFENDER' ([Text.Encoding]::UTF8.GetBytes($fixtureProtection))))
         # .NET Framework's redirected-input writer uses Console.InputEncoding.
         # A UTF-8 BOM on hosted runners becomes part of the first menu choice.
@@ -91,6 +98,7 @@ try{
             if(-not $process.WaitForExit(20000)){$process.Kill();throw 'Standalone menu did not exit.'}
             $menu=$out.GetAwaiter().GetResult();$errors=$err.GetAwaiter().GetResult()
             Check ($process.ExitCode -eq 0 -and $menu -match 'Android 13' -and -not $errors) "standalone .cmd menu opens and exits from a special-character path ($errors)"
+            Check ($menu.Contains('Data [custom]') -and $menu.Contains('Install [custom]')) 'first standalone menu shows both resolved paths before any action'
         }finally{$process.Dispose()}
         $process=[Diagnostics.Process]::Start($info)
         try{

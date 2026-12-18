@@ -547,6 +547,37 @@ function Get-BsrNativeError($Failure) {
     return $null
 }
 
+function Enable-BsrSparseImage([IO.FileStream]$Stream) {
+    # Mark only the newly truncated scratch file. Unsupported filesystems
+    # and hosts without Add-Type keep the ordinary sequential copy.
+    try {
+        if (-not ('Bsr.SparseImage' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace Bsr {
+    public static class SparseImage {
+        [DllImport("kernel32.dll")]
+        static extern bool DeviceIoControl(SafeFileHandle file, uint code, IntPtr input, uint inputSize,
+            IntPtr output, uint outputSize, out uint returned, IntPtr overlapped);
+        public static bool Enable(SafeFileHandle file) {
+            const uint FSCTL_SET_SPARSE = 0x900C4;
+            uint returned;
+            return DeviceIoControl(file, FSCTL_SET_SPARSE, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero);
+        }
+        public static bool IsZero(byte[] buffer, int count) {
+            for (int i = 0; i < count; i++) if (buffer[i] != 0) return false;
+            return true;
+        }
+    }
+}
+'@
+        }
+        return [Bsr.SparseImage]::Enable($Stream.SafeFileHandle)
+    } catch { return $false }
+}
+
 function Copy-BsrDiskRegion([string]$Device, [long]$Start, [long]$Length, [string]$Destination) {
     if($Start -lt 0 -or $Length -le 0 -or ($Start % 512) -or ($Length % 512)){throw 'Disk region must have a positive, sector-aligned size and offset.'}
     $inputStream=[IO.File]::Open($Device,'Open','Read','ReadWrite')
@@ -554,14 +585,23 @@ function Copy-BsrDiskRegion([string]$Device, [long]$Start, [long]$Length, [strin
         $inputStream.Position=$Start
         $outputStream=[IO.File]::Open($Destination,'Create','Write','None')
         try {
-            $buffer=New-Object byte[] (16MB)
+            $sparse=$Length -ge 16MB -and (Enable-BsrSparseImage $outputStream)
+            $blockSize=if($sparse){2MB}else{16MB}
+            $buffer=New-Object byte[] $blockSize
             $remaining=$Length
             while($remaining -gt 0){
                 $count=$inputStream.Read($buffer,0,[int][Math]::Min([long]$buffer.Length,[long]$remaining))
                 if($count -le 0){throw "Short disk read: $remaining of $Length bytes missing. Refusing to edit or write back an incomplete image."}
-                $outputStream.Write($buffer,0,$count)
+                if($sparse -and [Bsr.SparseImage]::IsZero($buffer,$count)){
+                    $outputStream.Position+=$count
+                }else{
+                    $outputStream.Write($buffer,0,$count)
+                }
                 $remaining-=$count
             }
+            # A seek past the last nonzero block does not extend the file.
+            # Set the logical length only after every source byte was read.
+            if($sparse){$outputStream.SetLength($Length)}
         } finally {$outputStream.Dispose()}
     } finally {$inputStream.Dispose()}
 }
