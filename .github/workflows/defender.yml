@@ -21,8 +21,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  distribution:
+    name: Verify standalone scripts and payload integrity
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - shell: powershell
+        run: powershell -NoProfile -File tests/Check-Embedded-Sync.ps1
+
   defender:
     name: Defender on ${{ matrix.os }}
+    needs: distribution
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -31,9 +41,6 @@ jobs:
         os: [windows-2022, windows-2025, windows-11-arm]
     steps:
       - uses: actions/checkout@v5
-      - name: Verify standalone scripts and payload integrity
-        shell: powershell
-        run: powershell -NoProfile -File tests/Check-Embedded-Sync.ps1
       - name: Defender failure and policy simulations
         shell: powershell
         run: powershell -NoProfile -File tests/Run-Defender-Tests.ps1

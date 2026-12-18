@@ -47,6 +47,27 @@ function Get-BsrCiUnrelatedPreferences {
         Select-Object ExclusionProcess,ExclusionExtension,DisableRealtimeMonitoring,DisableBehaviorMonitoring,DisableIOAVProtection,DisableScriptScanning,DisableLocalAdminMerge |
         ConvertTo-Json -Depth 4 -Compress
 }
+function Invoke-BsrCiMenu($StartInfo,[string]$Choices,[string]$LogName,[int]$TimeoutSec=120){
+    $originalInput=[Console]::InputEncoding
+    $process=$null
+    try{
+        # A BOM becomes part of the first menu selection on hosted Windows.
+        [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)
+        $process=[Diagnostics.Process]::Start($StartInfo)
+        $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
+        $process.StandardInput.WriteLine($Choices);$process.StandardInput.Close()
+        if(-not $process.WaitForExit($TimeoutSec*1000)){throw "Standalone menu timed out ($LogName)."}
+        $output=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
+        [IO.File]::WriteAllText((Join-Path $evidence $LogName),$output)
+        [pscustomobject]@{ExitCode=$process.ExitCode;Output=$output}
+    }finally{
+        [Console]::InputEncoding=$originalInput
+        if($process){
+            if(-not $process.HasExited){$null=Invoke-BsrNative taskkill.exe @('/PID',[string]$process.Id,'/T','/F') 20}
+            $process.Dispose()
+        }
+    }
+}
 $testRoot=Join-Path $env:SystemDrive ('bsr_defender_ci_'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($testRoot)
 try{
@@ -178,28 +199,17 @@ try{
             }finally{$env:TEMP=$oldTemp;$env:TMP=$oldTmp}
         }else{Write-Output 'Native emulator payload execution is outside the Windows ARM Defender-only scope.'}
     }finally{Remove-BsrRuntimeSession $payloadSession $runtime}
-    $originalInput=[Console]::InputEncoding
-    [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)
-    try{
-        for($run=1;$run -le 2;$run++){
-            $info=New-Object Diagnostics.ProcessStartInfo
-            $info.FileName=$env:ComSpec;$info.Arguments='/d /v:off /c ""'+$rooter+'""'
-            $info.UseShellExecute=$false;$info.CreateNoWindow=$true
-            $info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
-            $process=[Diagnostics.Process]::Start($info)
-            try{
-                $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
-                $process.StandardInput.WriteLine('0');$process.StandardInput.Close()
-                if(-not $process.WaitForExit(120000)){$process.Kill();throw 'Standalone Defender preparation timed out.'}
-                $output=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
-                [IO.File]::WriteAllText((Join-Path $evidence ('standalone-'+$run+'.log')),$output)
-                Assert-BsrCi ($process.ExitCode -eq 0 -and $output -match '(?s)Defender coverage verified.*Defender exclusions stay in place.*Android 13') "standalone run $run verifies protection before showing its menu"
-            }finally{$process.Dispose()}
-            Assert-BsrCi (Test-BsrDefenderExclusion $context $rooter) "standalone run $run retains its exact script exclusion after exit"
-            $count=@((Get-MpPreference).ExclusionPath).Count
-            if($run -eq 1){$firstCount=$count}else{Assert-BsrCi ($count -eq $firstCount) 'repeated standalone launches do not grow the exclusion list'}
-        }
-    }finally{[Console]::InputEncoding=$originalInput}
+    $info=New-Object Diagnostics.ProcessStartInfo
+    $info.FileName=$env:ComSpec;$info.Arguments='/d /v:off /c ""'+$rooter+'""'
+    $info.UseShellExecute=$false;$info.CreateNoWindow=$true
+    $info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+    for($run=1;$run -le 2;$run++){
+        $menu=Invoke-BsrCiMenu $info '0' "standalone-$run.log"
+        Assert-BsrCi ($menu.ExitCode -eq 0 -and $menu.Output -match '(?s)Defender coverage verified.*Defender exclusions stay in place.*Android 13') "standalone run $run verifies protection before showing its menu"
+        Assert-BsrCi (Test-BsrDefenderExclusion $context $rooter) "standalone run $run retains its exact script exclusion after exit"
+        $count=@((Get-MpPreference).ExclusionPath).Count
+        if($run -eq 1){$firstCount=$count}else{Assert-BsrCi ($count -eq $firstCount) 'repeated standalone launches do not grow the exclusion list'}
+    }
     Assert-BsrCi (-not (Test-BsrDefenderExclusion $context $rooterDirectory)) 'script exemption does not exempt its containing download directory'
     Assert-BsrCi ((Get-BsrFileHash $rooter) -ceq (Get-BsrFileHash (Join-Path $repo 'blueStackRoot.cmd'))) 'real-time-protected standalone build retains the exact distribution bytes'
 
@@ -242,17 +252,17 @@ try{
     [IO.File]::WriteAllText((Join-Path $rooterDirectory 'bluestacksconfig.txt'),$layout)
     $beforeFiles=@{}
     foreach($path in @($disk,$dataDisk,$player,$configuration)){$beforeFiles[$path]=Get-BsrFileHash $path}
-    $originalInput=[Console]::InputEncoding
-    [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)
-    $process=[Diagnostics.Process]::Start($info)
-    try{
-        $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
-        $process.StandardInput.WriteLine("1`r`n`r`n0");$process.StandardInput.Close()
-        if(-not $process.WaitForExit(180000)){$process.Kill();throw 'Standalone preflight fixture timed out.'}
-        $output=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
-        [IO.File]::WriteAllText((Join-Path $evidence 'standalone-preflight.log'),$output)
-        Assert-BsrCi ($process.ExitCode -ne 0 -and $output -match 'Truncated|Unknown disk content|detected Unknown') 'real standalone pipeline reaches the disk preflight and rejects the invalid fixture'
-    }finally{$process.Dispose();[Console]::InputEncoding=$originalInput}
+    $choices="1`r`n`r`n0"
+    $pathsBefore=@((Get-MpPreference).ExclusionPath)
+    $operationLock=Enter-BsrOperationLock
+    try{$busy=Invoke-BsrCiMenu $info $choices 'standalone-busy.log'}
+    finally{$operationLock.ReleaseMutex();$operationLock.Dispose()}
+    Assert-BsrCi ($busy.ExitCode -ne 0 -and $busy.Output -match 'Another blueStackRoot operation is running') 'a competing operation is refused at the lock'
+    $pathsAfter=@((Get-MpPreference).ExclusionPath)
+    Assert-BsrCi ($pathsBefore -contains $sentinel -and @(Compare-Object $pathsBefore $pathsAfter).Count -eq 0) 'a refused action leaves the path exclusion list unchanged'
+
+    $preflight=Invoke-BsrCiMenu $info $choices 'standalone-preflight.log' 180
+    Assert-BsrCi ($preflight.ExitCode -ne 0 -and $preflight.Output -match 'Truncated|Unknown disk content|detected Unknown') 'real standalone pipeline reaches the disk preflight and rejects the invalid fixture'
     foreach($path in @($disk,$dataDisk,$player)){
         Assert-BsrCi (Test-BsrDefenderExclusion $context $path) ("actual selected target has effective coverage: "+[IO.Path]::GetFileName($path))
     }

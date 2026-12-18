@@ -2,18 +2,24 @@
 
 The rooter automatically checks Microsoft Defender before extracting its runtime scripts. When
 Defender antivirus is active, it verifies effective exclusion coverage for the exact rooter file and
-the dedicated runtime directory. Before an installation or undo begins, it also checks the selected
-BlueStacks player, shared master disk and instance data disk.
+the dedicated runtime directory. The menu shows whether startup exclusions persist or were skipped.
+Opening the menu alone can add the two startup exclusions. The player and disks are checked only
+after the selected installation has been resolved and the operation lock acquired. A second copy
+refused at that lock leaves its selected targets alone.
 
 Existing effective coverage is reused. Missing path coverage is added with Microsoft's supported
 Defender interface and checked using `MpCmdRun -CheckExclusion`. A successful preference write alone
 does not allow installation to continue. Verification failures stop the operation before that stage
-changes BlueStacks files. A delayed setting update is retried a bounded number of times.
+changes BlueStacks files. A delayed setting update is retried a bounded number of times. Repeated
+spellings of a Windows path are checked once per request. Auto checks again before Data, Clean and
+Finalize, so an earlier result cannot hide a later policy failure at those boundaries.
 
 Exclusions stay in place after success, errors and process exit. This is deliberate. The rooter
 preserves existing exclusions and never replaces the whole list. It does not disable antivirus,
 change tamper protection, configure process-wide exceptions, or modify ASR and Controlled Folder
-Access policies. Other antivirus products need their own supported configuration.
+Access policies. A path exclusion can also apply to a replacement file at the same location.
+Keep these paths under your control and review exclusions when you stop using a copy.
+See [Microsoft's guidance on antivirus exclusions](https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-exclusions-configure).
 
 ## Excluded paths
 
@@ -24,16 +30,21 @@ Access policies. Other antivirus products need their own supported configuration
 | Resolved `HD-Player.exe` | The exact player used for the selected installation |
 | Resolved master `Root.vhd` | The actual system disk shared by that instance's Android version |
 | Selected instance's declared data disk | The file named by its `.bstk`, with peer-disk references rejected |
-| An explicitly supplied external Magisk APK | That exact optional input file |
+| External Magisk APK used by Auto, Prep or Data | Only the selected file, including a `Magisk*.apk` picked up by the launcher |
 
 The containing Downloads folder, whole TEMP folder, entire BlueStacks installation and unrelated
 instances are not added. Temporary session files are still cleaned after normal completion or an
 error. The stable, restricted runtime exclusion remains, so repeated runs do not accumulate
 exceptions for abandoned temporary folders.
 
-If Defender is absent, stopped or passive, the rooter reports that it has no verified active Defender
-coverage. It does not start or disable security services. A running service whose status cannot be
-verified causes a stop. Managed settings that reject or ignore additions also cause a clear stop.
+If Defender is absent, stopped with manual or disabled startup, or in passive mode, the rooter
+skips Defender preferences. It never starts or disables security services. If Defender is starting,
+stopping or unexpectedly stopped despite automatic startup, the rooter retries briefly and then
+stops. Normal mode with both service and antivirus enabled still counts as active when real-time
+scanning is off. Missing or invalid status flags stop the operation. With both flags enabled,
+an ambiguous mode such as EDR Block Mode also stops it.
+[Microsoft's mode descriptions](https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-windows#use-powershell-to-check-the-status-of-microsoft-defender-antivirus)
+explain why EDR Block Mode alone cannot establish which antivirus is primary.
 
 This handles Defender antivirus path exclusions. It cannot restore a file quarantined before the
 script starts, override a Windows permission denial, or make a modified executable's original vendor
@@ -47,15 +58,18 @@ delayed updates, verification errors, bounded retries, literal paths, XML mappin
 before extraction. The distribution tests also isolate their security-setting interactions.
 
 The `Defender compatibility` GitHub workflow uses disposable Windows Server 2022, Server 2025 and
-Windows 11 ARM runners. It captures the actual Defender state before testing. Hosted images can have
-scanning disabled and drive-wide exclusions, so the integration job enables protection and removes
-those runner-only defaults before exercising the production helper.
+Windows 11 ARM runners. The workflow checks the embedded build once, then each platform runs the
+simulations before live testing. The integration job records the initial Defender state, enables
+protection and removes only the image's `C:\` and `D:\` exclusions if present. Inherited coverage
+of the readiness probe blocks the test. Other path, extension and process exclusions stay in place.
 
 The real integration checks use the harmless EICAR test string, never executed, to require a detected
 and removed unexcluded control. They then check exact-file coverage, survival of an excluded control,
 detection after removal of that test exception, inherited runtime coverage, preserved existing
-settings and unchanged protection state. The actual standalone launcher is exercised twice, followed
-by a BlueStacks-shaped fixture whose invalid disk must fail before any host modification.
+settings and unchanged protection state. The actual standalone launcher is exercised twice.
+The job holds the operation lock while starting an isolated BlueStacks fixture and compares the
+path list before and after refusal. After it releases the lock, the fixture's invalid disk must
+fail preflight with the player, disks and configuration byte-identical.
 It also checks a forcibly terminated launcher and extracts the actual bundled components. On x64
 runners, the bundled debugfs/DLLs and disposable VHD/ext4 operations run under active protection.
 The Windows ARM job verifies Defender behavior without advertising native BlueStacks compatibility.
@@ -65,7 +79,7 @@ Capability, engine/signature versions, individual results, standalone output and
 retained as workflow artifacts. These tests establish their reported scenarios. They do not establish
 full BlueStacks guest compatibility on Windows ARM or reproduce every enterprise security policy.
 
-## Recorded results
+## Recorded results for v23.1
 
 The expanded [hosted run](https://github.com/Jordan231111/BluestacksRoot/actions/runs/50348438719)
 passed all three platforms with real-time protection enabled and the runner's broad drive exclusions

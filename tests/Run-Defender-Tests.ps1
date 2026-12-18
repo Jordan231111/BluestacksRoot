@@ -39,8 +39,8 @@ try{
         Reject {New-BsrDefenderContext} 'Cannot verify' 'incomplete status blocks preference changes'
         $script:fakeStatus=[pscustomobject]@{AMServiceEnabled=$true;AntivirusEnabled='False';AMRunningMode='Normal'}
         Reject {New-BsrDefenderContext} 'Cannot verify' 'a string cannot stand in for a Boolean status'
-        $script:fakeStatus=[pscustomobject]@{AMServiceEnabled=$true;AntivirusEnabled=$true;AMRunningMode='Unknown'}
-        Reject {New-BsrDefenderContext} 'Cannot verify' 'an ambiguous running mode cannot authorize preference changes'
+        $script:fakeStatus=[pscustomobject]@{AMServiceEnabled=$true;AntivirusEnabled=$true;AMRunningMode='EDR Block Mode'}
+        Reject {New-BsrDefenderContext} 'Cannot verify.*EDR Block Mode' 'an ambiguous running mode cannot authorize preference changes'
         $script:fakeService.Status='Stopped'
         Check (-not (New-BsrDefenderContext).Active) 'stopped Defender is reported without changing service settings'
         $script:fakeService=$null
@@ -48,7 +48,10 @@ try{
         $script:fakeService=[pscustomobject]@{Status='StartPending'}
         Reject {New-BsrDefenderContext} 'settled' 'transitional service state stops before installation'
         Check ($script:waits -eq 4) 'only transient startup failures wait, with four delays at most'
-        $script:fakeService.Status='Running'
+        $script:fakeService=[pscustomobject]@{Status='Stopped';StartType='Automatic'}
+        $script:fakeStatus.AMRunningMode='Normal';$script:waits=0
+        function Start-Sleep {$script:waits++;$script:fakeService.Status='Running'}
+        Check ((New-BsrDefenderContext).Active -and $script:waits -eq 1) 'automatic startup is retried until the service reports a verifiable state'
         function Get-MpComputerStatus {throw 'fixture denied status query'}
         Reject {New-BsrDefenderContext} 'Cannot verify' 'status failures on a running service fail closed'
         function Get-Service {throw 'fixture service query denied'}
