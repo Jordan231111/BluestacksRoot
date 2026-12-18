@@ -10,6 +10,8 @@ $evidence=Join-Path $env:GITHUB_WORKSPACE 'defender-evidence'
 [void][IO.Directory]::CreateDirectory($evidence)
 $status=Get-MpComputerStatus -ErrorAction Stop
 $capability=[ordered]@{
+    Commit=$env:GITHUB_SHA
+    RooterSHA256=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '..\blueStackRoot.cmd') -Algorithm SHA256).Hash.ToLowerInvariant()
     ImageOS=$env:ImageOS;ImageVersion=$env:ImageVersion
     Windows=(Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture)
     PowerShell=$PSVersionTable.PSVersion.ToString()

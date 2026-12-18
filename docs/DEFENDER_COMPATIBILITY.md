@@ -64,3 +64,41 @@ Only disposable hosted CI can run that preparation script. It refuses local and 
 Capability, engine/signature versions, individual results, standalone output and Defender events are
 retained as workflow artifacts. These tests establish their reported scenarios. They do not establish
 full BlueStacks guest compatibility on Windows ARM or reproduce every enterprise security policy.
+
+## Recorded results
+
+The expanded [hosted run](https://github.com/Jordan231111/BluestacksRoot/actions/runs/50348438719)
+passed all three platforms with real-time protection enabled and the runner's broad drive exclusions
+removed. Windows 11 retained its enabled tamper protection throughout.
+
+| Hosted platform | Live checks | Simulated failure checks | Native scratch storage |
+| --- | ---: | ---: | --- |
+| Windows Server 2022 x64 | 36 passed | 40 passed | VHD and ext4 install/removal passed |
+| Windows Server 2025 x64 | 36 passed | 40 passed | VHD and ext4 install/removal passed |
+| Windows 11 Enterprise ARM | 33 passed | 40 passed | Defender-only scope |
+
+The real controls confirmed detection and removal outside the exclusion, preservation inside it,
+and detection after the test exemption was removed. The actual standalone rooter kept verified
+coverage after normal exit and forced termination. Repeated starts left the exclusion count stable.
+The player, selected disks and existing sentinel exclusion were covered while the containing
+download/install directories and another instance's data were still outside coverage.
+
+Early runs exposed short-path normalization in test fixtures, Defender service/provider restarts
+during definition updates, and delayed application of exclusion changes. Those cases received
+corrections and bounded retry coverage before the successful run above. Current runs and artifacts
+are available in the [Defender workflow](https://github.com/Jordan231111/BluestacksRoot/actions/workflows/defender.yml).
+
+The final rooter (`b193d21fe917fb9cb9d64735cda6c88300025214382ef1f99aa2197de2e7d5bd`)
+also completed a fresh local Android 9 installation on BlueStacks 5.22.297.1001 using the new runtime
+directory. `Pie64_13` passed 19 live assertions, including Magisk functionality, manager foreground,
+two cold boots (`16052 → 1924 → 18324`) and rejection/recovery of a planted bootstrap-hash fixture.
+[The manager screenshot](validation/defender-Pie64_13-rooted.png) records the final rooted state.
+This local machine still has Defender disabled. Active antivirus evidence comes from the hosted
+jobs above. The first local connection-only version query lost an ADB reply, and an overlapping
+attempt was refused by the operation lock before host changes. The subsequent sequential Auto run passed.
+Full undo then returned 0 and restored the original master/player SHA-256 values and the player's
+valid signature. The release [component manifest](validation/v23.1-distribution-manifest.json)
+records the updated rooter and unchanged bundled binaries.
+An independent check after booting the restored guest returned uid 2000, no `su`, and no manager
+package. The connection-only harness now uses the existing completed-reply retry helper for its
+Android version query, which passed on the same guest after the single-reply failures above.

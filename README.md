@@ -19,7 +19,7 @@ download, no other files, nothing to install. Tested on BlueStacks 5.22.297.1001
 
 Works on the 64-bit BlueStacks instances — **Android 9, 11, and 13**.
 
-**⬇️ [Download `blueStackRoot.cmd`](https://github.com/Jordan231111/BluestacksRoot/releases/download/v23/blueStackRoot.cmd)** — one file (~20 MB) with the **real Magisk APK embedded inside** — nothing else to download. *(All versions: [Releases page](https://github.com/Jordan231111/BluestacksRoot/releases).)*
+**⬇️ [Download `blueStackRoot.cmd`](https://github.com/Jordan231111/BluestacksRoot/releases/download/v23.1/blueStackRoot.cmd)** — one file (~20 MB) with the **real Magisk APK embedded inside** — nothing else to download. *(All versions: [Releases page](https://github.com/Jordan231111/BluestacksRoot/releases).)*
 
 1. **First, open the exact instance you want to root** — launch it from the Multi-Instance Manager and let
    it boot once. The tool roots the instance of your chosen Android version that you **opened most
@@ -218,7 +218,7 @@ Windows + BlueStacks 5 (nxt) or MSI App Player, run as Administrator. **Nothing 
 If Windows reports **Access is denied** when starting `HD-Player.exe`, that is a host launch
 failure before Android or ADB. If it reports **virtual disk support provider not found**, that is
 a Windows disk-mount failure. Neither message, by itself, proves antivirus interference.
-**For any problem, download [debug.cmd](https://github.com/Jordan231111/BluestacksRoot/releases/download/v23/debug.cmd)
+**For any problem, download [debug.cmd](https://github.com/Jordan231111/BluestacksRoot/releases/download/v23.1/debug.cmd)
 into the same folder as `blueStackRoot.cmd`, then double-click it and accept the Windows administrator
 prompt. No commands or options are needed.** It automatically collects file, temporary-storage,
 cloud-file, payload-extraction, Windows, disk and ADB evidence in one report. It selects an instance

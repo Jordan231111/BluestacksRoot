@@ -5,6 +5,15 @@ Player — from one file, fully automatically. Releases are grouped by the BlueS
 
 ---
 
+## v23.1 — Verified automatic Defender exclusions · 2026-12-18
+
+- Restore automatic Defender exclusions for the script, private work folder and selected BlueStacks files.
+- Reuse existing coverage, verify new additions before installation, and keep exclusions for future runs.
+- Add real Defender CI tests on Windows Server 2022, Server 2025 and Windows 11 ARM, including interrupted launches and detection controls.
+- Keep Defender enabled and report refused settings clearly. [Release notes](docs/RELEASE_v23.1.md).
+
+---
+
 ## v23 — Instance ownership and live workflow validation · 2026-12-18
 
 - Fix cases where the tool cannot connect to a running BlueStacks instance (#39/#41).

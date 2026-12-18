@@ -152,7 +152,7 @@ if ($ConnectionOnly) {
         if($endpoint -notmatch '^127\.0\.0\.1:([0-9]+)$' -or $ports -notcontains [int]$Matches[1]){
             throw "Live endpoint ownership changed for '$Instance'"
         }
-        $release=Adb @('-s',$endpoint,'exec-out','getprop','ro.build.version.release')
+        $release=AdbShellRetry $endpoint 'getprop ro.build.version.release'
         if($script:LastAdbExitCode -ne 0 -or $release.Trim() -notmatch '^\d+(\.\d+)*$'){throw 'Missing Android version reply.'}
         Write-Host "[PASS] $Instance PID=$($players[0].Id) endpoint=$endpoint Android=$release"
     } finally {

@@ -38834,8 +38834,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         $operationLock = Enter-BsrOperationLock
         $protectionSource=if($SelfCmd){$SelfCmd}else{$Self}
         $script:DefenderProtection=Initialize-BsrDefenderProtection $protectionSource
-        $script:DefenderTargets=@(Get-BsrDefenderTargetFiles $DataRoot $Install $Instance $Vhd)
-        if($MagiskApk){$script:DefenderTargets+=@($MagiskApk)}
+        if($script:DefenderProtection.Context.Active){
+            $script:DefenderTargets=@(Get-BsrDefenderTargetFiles $DataRoot $Install $Instance $Vhd)
+            if($MagiskApk){$script:DefenderTargets+=@($MagiskApk)}
+        }
         Confirm-BsrActionProtection
         $script:WorkDir=New-BsrRuntimeSession $script:DefenderProtection.RuntimeRoot 'session'
         switch($Action){
@@ -44134,7 +44136,7 @@ function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
 
 function Invoke-LauncherAction([string]$Base, [switch]$Undo, [switch]$Full) {
     $paths = Resolve-LauncherPaths $Base
-    if($script:defenderProtection){
+    if($script:defenderProtection -and $script:defenderProtection.Context.Active){
         $targets=Get-BsrDefenderTargetFiles $paths.BSR_DATADIR $paths.BSR_INSTALL $paths.BSR_INSTANCE $paths.BSR_VHD
         Set-BsrDefenderCoverage $script:defenderProtection.Context -Files $targets
     }

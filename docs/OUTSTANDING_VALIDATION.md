@@ -1,5 +1,8 @@
 # Outstanding validation · 18 December 2026
 
+This matrix records the v23 live workflow. Later Defender preparation changes and their active
+Windows CI tests are tracked in [Defender compatibility](DEFENDER_COMPATIBILITY.md).
+
 **The core live workflow gate is complete for Android 9 and 13 on BlueStacks 5.22.297.1001.**
 The v23 release is limited to the evidence below. Android 11, MSI App Player, the reported Windows 11
 launch-denial environment and active antivirus compatibility were not validated on this host.

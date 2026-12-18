@@ -1,5 +1,9 @@
 # Antivirus and distribution review · 18 December 2026
 
+This records the v23 assessment. Automatic, persistent, verified Defender path exclusions were
+subsequently restored at the maintainer's request. Current behavior and active-Defender CI coverage
+are documented in [Defender compatibility](DEFENDER_COMPATIBILITY.md).
+
 The single-file build can be made easier to inspect, but a lower detection rate has **not** been
 measured. No vendor approval was obtained for this build. This host started with `WinDefend` and
 `WdNisSvc` stopped and disabled; `Get-MpComputerStatus` failed. Its live emulator results therefore
