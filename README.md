@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/Jordan231111/BluestacksRoot/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/Jordan231111/BluestacksRoot?style=flat&logo=github"></a>
   <a href="https://github.com/Jordan231111/BluestacksRoot/network/members"><img alt="Forks" src="https://img.shields.io/github/forks/Jordan231111/BluestacksRoot?style=flat&logo=github"></a>
-  <img alt="BlueStacks" src="https://img.shields.io/badge/BlueStacks%205-5.22.265.1013%20%E2%9C%93-blue">
+  <img alt="BlueStacks" src="https://img.shields.io/badge/BlueStacks%205-5.22.297.1001%20%E2%9C%93-blue">
   <img alt="Magisk" src="https://img.shields.io/badge/Magisk-Kitsune%20Mask%20v31-brightgreen">
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-CC%20BY--NC--ND%204.0-lightgrey"></a>
 </p>
@@ -11,7 +11,7 @@
 **Root BlueStacks 5 / MSI App Player with real Magisk — from one file, with no traces left behind.**
 **Run `blueStackRoot.cmd` as administrator, pick your Android version, and you're rooted.**
 **A Magisk Delta (Kitsune v31) build is now bundled inside the `.cmd` itself** — no separate Magisk
-download, no other files, nothing to install. Tested on BlueStacks 5.22.265.1013 (Android 9, 11 and 13).
+download, no other files, nothing to install. Tested on BlueStacks 5.22.297.1001 (Android 9 and 13). Android 11 was previously tested on 5.22.265.1013.
 
 ---
 
@@ -19,7 +19,7 @@ download, no other files, nothing to install. Tested on BlueStacks 5.22.265.1013
 
 Works on the 64-bit BlueStacks instances — **Android 9, 11, and 13**.
 
-**⬇️ [Download `blueStackRoot.cmd`](https://github.com/Jordan231111/BluestacksRoot/releases/download/v22.1/blueStackRoot.cmd)** — one file (~20 MB) with the **real Magisk APK embedded inside** — nothing else to download. *(All versions: [Releases page](https://github.com/Jordan231111/BluestacksRoot/releases).)*
+**⬇️ [Download `blueStackRoot.cmd`](https://github.com/Jordan231111/BluestacksRoot/releases/download/v23/blueStackRoot.cmd)** — one file (~20 MB) with the **real Magisk APK embedded inside** — nothing else to download. *(All versions: [Releases page](https://github.com/Jordan231111/BluestacksRoot/releases).)*
 
 1. **First, open the exact instance you want to root** — launch it from the Multi-Instance Manager and let
    it boot once. The tool roots the instance of your chosen Android version that you **opened most
@@ -127,11 +127,11 @@ keeps closing** the moment you enable root, that's the **disk-integrity / anti-t
 **BlueStacks 5.22+**. Almost every other guide tells you to **downgrade to 5.22.130.1019** — **you don't
 have to.**
 
-`blueStackRoot` applies a **one-byte HD-Player anti-tamper patch** that bypasses the disk-integrity check,
-so you can **root the *latest* BlueStacks (5.22.210) without downgrading** — and it installs **real Magisk**
+`blueStackRoot` applies a **two-byte HD-Player anti-tamper patch** that bypasses the disk-integrity check,
+so you can **root BlueStacks 5.22.297.1001 without downgrading** — and it installs **real Magisk**
 with **no traces**, not a detectable classic `su`. If `bst.feature.rooting` keeps **reverting to `0`** on
 launch, that's the same anti-tamper system, and this tool handles it for you. Full technical breakdown:
-[`docs/BLUESTACKS_ROOTING_DEEP_DIVE.md`](docs/BLUESTACKS_ROOTING_DEEP_DIVE.md) §2 (the single-byte patch).
+[`docs/BLUESTACKS_ROOTING_DEEP_DIVE.md`](docs/BLUESTACKS_ROOTING_DEEP_DIVE.md) §2 (the two-byte patch).
 
 ## ❓ Why does `getenforce` say `Disabled`? Do I need a permissive-mode option?
 
@@ -152,8 +152,8 @@ BlueStacks 5.22 defeats the classic "inject `su` into the disk" trick: it overmo
 System* button also leaves `/data/adb/magisk` **empty**, so the daemon aborts with "environment
 incomplete". This tool solves all of that:
 
-1. **One-byte patch** on `HD-Player.exe` (NOP the disk-integrity `JZ`, `74 5B → 90 90`) so a modified
-   `Root.vhd` is accepted and a tampered `/system` boots. It's a **version-proof byte-scan**, so it tracks new BlueStacks builds — run on 5.22.169 and the current **5.22.210**.
+1. **Two-byte patch** on `HD-Player.exe` (NOP the disk-integrity `JZ`, `74 5B → 90 90`) so a modified
+   `Root.vhd` is accepted and a tampered `/system` boots. It's a **version-proof byte-scan**, so it tracks new BlueStacks builds — run on 5.22.169 and the tested **5.22.297.1001**.
 2. **Offline write:** using the embedded `debugfs`, it writes Magisk's `/system` payload + a **gated**
    `bootanim.rc` directly into `Root.vhd` — no Windows ext4 driver needed.
 3. **The breakthrough:** it boots once with a tiny **bootstrap su** to populate **`/data/adb/magisk`** (the
@@ -214,7 +214,7 @@ Windows + BlueStacks 5 (nxt) or MSI App Player, run as Administrator. **Nothing 
 If Windows reports **Access is denied** when starting `HD-Player.exe`, that is a host launch
 failure before Android or ADB. If it reports **virtual disk support provider not found**, that is
 a Windows disk-mount failure. Neither message, by itself, proves antivirus interference.
-**For any problem, download [debug.cmd](https://github.com/Jordan231111/BluestacksRoot/releases/download/v22.1/debug.cmd)
+**For any problem, download [debug.cmd](https://github.com/Jordan231111/BluestacksRoot/releases/download/v23/debug.cmd)
 into the same folder as `blueStackRoot.cmd`, then double-click it and accept the Windows administrator
 prompt. No commands or options are needed.** It automatically collects file, temporary-storage,
 cloud-file, payload-extraction, Windows, disk and ADB evidence in one report. It selects an instance

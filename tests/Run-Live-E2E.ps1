@@ -20,9 +20,12 @@
     3. ASSERT the pipeline reached "VERIFY PASS" and reported NO competing su
     4. independently re-check over adb: uid=0, /system/bin/su -> magisk, NO /system/xbin/su,
        `magisk -c` is the kitsune build, the manager package is installed; screenshot the app
+       and require its MainActivity in the foreground (resolve first-run permissions if prompted)
     5. reboot and re-assert uid=0 + still NO /system/xbin/su (persistence)
 
   Usage (Administrator):
+    # Exercise only the shipped boot and ownership checks, including on a clean guest.
+    powershell -NoProfile -File tests\Run-Live-E2E.ps1 -Instance Pie64_8 -ConnectionOnly
     powershell -NoProfile -ExecutionPolicy Bypass -File tests\Run-Live-E2E.ps1 -Instance Tiramisu64_9
     ...                                                                        -Revert -Instance Tiramisu64_9
     ... -Instance Tiramisu64_9 -SimulateLostPopulateReply  # replay real population after a discarded reply
@@ -41,11 +44,16 @@ param(
     [int]$RebootCycles = 1,
     [switch]$NoBackup,
     [switch]$VerifyOnly,
+    [switch]$ConnectionOnly,
     [switch]$CheckFailurePaths,
     [switch]$SimulateLostPopulateReply,
     [switch]$Revert
 )
 $ErrorActionPreference = 'Stop'
+if($Instance -cnotmatch '^[A-Za-z0-9]+(?:_[0-9]+)?$'){throw 'Invalid live test instance identifier.'}
+if($ConnectionOnly -and ($VerifyOnly -or $Revert -or $CheckFailurePaths -or $SimulateLostPopulateReply)){
+    throw 'ConnectionOnly cannot be combined with installation, verification or cleanup tests.'
+}
 if($SimulateLostPopulateReply -and ($VerifyOnly -or $Revert)){throw '-SimulateLostPopulateReply requires the full Auto pipeline.'}
 $here = if ($PSScriptRoot) { $PSScriptRoot } elseif ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { (Get-Location).Path }
 $repo = Split-Path -Parent $here
@@ -118,7 +126,10 @@ $resolveArgs = @($Engine, '-Action', 'Resolve', '-SelfPath', $Cmd, '-Base', $bas
 if($DataDir){$resolveArgs += @('-DataDir',$DataDir)}
 if($InstallDir){$resolveArgs += @('-InstallDir',$InstallDir)}
 $res = Run-PsFile $resolveArgs
-$paths = @{}; foreach ($l in ($res -split "`r?`n")) { if ("$l" -match '^(BSR_\w+)=(.*)$') { $paths[$Matches[1]] = $Matches[2] } }
+$paths = @{}; foreach ($l in ($res -split "`r?`n")) { if ("$l" -cmatch '^(BSR_\w+)=(.*)$') { $paths[$Matches[1]] = $Matches[2] } }
+if ($LASTEXITCODE -ne 0 -or $paths.BSR_INSTANCE -ine $Instance -or -not [IO.File]::Exists($paths.BSR_BSTK)){
+    throw "Could not resolve the exact requested instance '$Instance': $res"
+}
 $InstallDir = $paths['BSR_INSTALL']
 $DataDir = $paths['BSR_DATADIR']
 $conf = $paths['BSR_CONF']
@@ -127,19 +138,33 @@ if (-not $InstallDir -or -not $DataDir -or -not $conf -or -not $vhd) { throw "va
 if (-not $Adb) { $Adb = Join-Path $InstallDir 'HD-Adb.exe' }
 if (-not $Player) { $Player = Join-Path $InstallDir 'HD-Player.exe' }
 foreach ($f in @($Adb,$Player,$conf,$vhd)) { if (-not (Test-Path -LiteralPath $f)) { throw "missing resolved BlueStacks file: $f" } }
-$env:ANDROID_ADB_SERVER_PORT=Select-BsrAdbServerPort (Get-BsrAdbServerPortState $Adb)
+if ($ConnectionOnly) {
+    # Dot-sourcing loads the exact shipped functions without dispatching Auto.
+    # No edits, privilege checks, forced restarts, screenshots or installs.
+    $savedPort=$env:ANDROID_ADB_SERVER_PORT
+    $lock=Enter-BsrOperationLock
+    try {
+        . $Magisk -Instance $Instance -SelfCmd $Cmd -Engine $Engine -Vhd $vhd -Conf $conf -Install $InstallDir
+        $endpoint=Boot-And-Wait $BootTimeout
+        $players=@(Get-BsrInstanceProcesses $Instance $PlayerLog)
+        if($players.Count -ne 1){throw "Ambiguous live identity for '$Instance'"}
+        $ports=@(Get-BsrOwnedPorts @(Get-BsrTcpListeners) @($players[0].Id))
+        if($endpoint -notmatch '^127\.0\.0\.1:([0-9]+)$' -or $ports -notcontains [int]$Matches[1]){
+            throw "Live endpoint ownership changed for '$Instance'"
+        }
+        $release=Adb @('-s',$endpoint,'exec-out','getprop','ro.build.version.release')
+        if($script:LastAdbExitCode -ne 0 -or $release.Trim() -notmatch '^\d+(\.\d+)*$'){throw 'Missing Android version reply.'}
+        Write-Host "[PASS] $Instance PID=$($players[0].Id) endpoint=$endpoint Android=$release"
+    } finally {
+        try { if($script:AdbServerInit){Stop-BsrAdbServer $Adb} }
+        finally { $env:ANDROID_ADB_SERVER_PORT=$savedPort; $lock.ReleaseMutex();$lock.Dispose() }
+    }
+    exit 0
+}
+$env:ANDROID_ADB_SERVER_PORT=Select-BsrAdbServerPort (Get-BsrAdbServerPortState $Adb) -RequireFree
 function Get-ExactInstanceProcesses {
     $playerLog=Join-Path $DataDir 'Logs\Player.log'
     Get-BsrInstanceProcesses $Instance $playerLog | ForEach-Object {[pscustomobject]@{ProcessId=$_.Id}}
-}
-function Get-ExactInstanceAdbPorts {
-    $ids=@(Get-ExactInstanceProcesses | Select-Object -ExpandProperty ProcessId)
-    if(-not $ids){return @()}
-    @(
-        Get-BsrTcpListeners |
-        Where-Object {$_.LocalPort -ge 5550 -and $_.LocalPort -le 5900 -and $ids -contains $_.OwningProcess} |
-        Select-Object -ExpandProperty LocalPort -Unique
-    )
 }
 # the EXACT instance's adb port from conf (Resolve matches the base, which may be a different clone)
 $adbPort = '5555'
@@ -161,10 +186,9 @@ function Wait-Boot([int]$sec) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $sec) {
         $exactIds=@(Get-ExactInstanceProcesses | Select-Object -ExpandProperty ProcessId)
-        $livePorts=@(Get-ExactInstanceAdbPorts)
-        if(-not $exactIds){Start-Sleep 2;continue}
-        $cands = @($livePorts)
-        foreach ($p in ($cands | Select-Object -Unique)) {
+        if($exactIds.Count -ne 1){Start-Sleep 2;continue}
+        foreach ($p in @(Get-BsrOwnedPorts @(Get-BsrTcpListeners) $exactIds)) {
+            if (($p -lt 5550 -or $p -gt 5900) -and $p -ne [int]$adbPort){continue}
             $s = "127.0.0.1:$p"
             Adb @('connect', $s) | Out-Null
             $state=Adb-State $s
@@ -245,7 +269,14 @@ function Shot([string]$name) {
         finally {$file.Dispose();$process.Dispose()}
         $bytes=[IO.File]::ReadAllBytes($png)
         if(-not $failure -and $bytes.Length -ge 8 -and [BitConverter]::ToString($bytes,0,8) -eq '89-50-4E-47-0D-0A-1A-0A'){
-            Info "shot -> $png";return
+            Info "shot -> $png"
+            $activities=Shell-Retry 'dumpsys activity activities'
+            $foreground=@($activities -split '\r?\n' | Where-Object {$_ -match '^\s*(?:mResumedActivity|topResumedActivity)\s*[:=]'})
+            if($foreground.Count -ne 1 -or $foreground[0] -notmatch ([regex]::Escape($PKG)+'/com\.topjohnwu\.magisk\.ui\.MainActivity\b')){
+                throw "Manager MainActivity is not the sole foreground activity: $($foreground -join '; '). Inspect $png, resolve any Android permission prompt, then repeat with -VerifyOnly."
+            }
+            Ok 'manager MainActivity is foreground (no permission screen accepted as manager evidence)'
+            return
         }
         Adb @('disconnect',$script:serial)|Out-Null
         Start-Sleep 1

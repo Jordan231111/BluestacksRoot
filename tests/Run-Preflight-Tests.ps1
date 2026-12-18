@@ -59,6 +59,15 @@ try {
     Check ($code -ne 0 -and $output -match 'Worker bootstrap failed' -and $output -notmatch '<Objs|EncodedCommand' -and -not $output.Contains($env:USERPROFILE)) 'worker bootstrap failures are readable and redact paths without CLI XML metadata'
     $env:SELF=$debug
 
+    # A readable -Command must retain literal path data just as the former
+    # encoded worker did. Include PowerShell metacharacters and a subexpression
+    # that would throw if an extra evaluation layer were accidentally added.
+    $literalFile=Join-Path $work ('literal [1] & O''Brien ! $(throw ''path evaluated''); '+[char]0xe9+'.cmd')
+    [IO.File]::WriteAllText($literalFile,'fixture')
+    $script:lines.Clear();$code=Invoke-DiagnosticWorker 'File' $literalFile
+    $output=$script:lines -join "`n"
+    Check ($code -eq 0 -and $output -match 'SHA256=' -and $output -notmatch 'Worker bootstrap failed') 'readable worker treats apostrophes, subexpressions, semicolons and Unicode paths as literal data'
+
     $locked=Join-Path $work 'locked [file].cmd';[IO.File]::WriteAllText($locked,'fixture')
     $lock=[IO.File]::Open($locked,'Open','Read','None')
     try {
@@ -88,13 +97,22 @@ try {
     $magisk=Get-BsrEmbeddedText $cmdBytes 'MAGISK'
     $parsed=[Management.Automation.Language.Parser]::ParseInput($magisk,[ref]$tokens,[ref]$errors)
     $suFunction=$parsed.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Ensure-BsrSu'},$false)
-    $slow=$magisk.Replace($suFunction.Extent.Text,'function Ensure-BsrSu { Start-Sleep -Seconds 30 }')
-    [IO.File]::WriteAllBytes($rooter,(Set-BsrEmbeddedBlock $cmdBytes 'MAGISK' ([Text.Encoding]::UTF8.GetBytes($slow))))
+    $untrusted=$magisk.Replace($suFunction.Extent.Text,"function Ensure-BsrSu { throw 'untrusted function ran' }")
+    [IO.File]::WriteAllBytes($rooter,(Set-BsrEmbeddedBlock $cmdBytes 'MAGISK' ([Text.Encoding]::UTF8.GetBytes($untrusted))))
+    $script:lines.Clear();$code=Invoke-DiagnosticWorker 'Payload' $rooter
+    $output=$script:lines -join "`n"
+    Check ($code -eq 0 -and $output -match 'PASS Ensure-BsrSu' -and $output -notmatch 'untrusted function ran') 'the diagnostic never invokes extraction code supplied by the checked file'
+    # Inject the delay only into a private copy of the trusted diagnostic.
+    $slowDebug=Join-Path $work 'slow-debug.cmd'
+    $slow=$text.Replace('function Ensure-BsrSu {','function Ensure-BsrSu { Start-Sleep -Seconds 30;')
+    [IO.File]::WriteAllText($slowDebug,$slow)
+    $env:SELF=$slowDebug
     $cache=Join-Path $temp 'bsr_work';[void][IO.Directory]::CreateDirectory($cache)
     $sentinel=Join-Path $cache 'existing.txt';[IO.File]::WriteAllText($sentinel,'keep')
     $script:lines.Clear();$code=Invoke-DiagnosticWorker 'Payload' $rooter 8
     $output=$script:lines -join "`n"
     Check ($code -ne 0 -and $output -match 'timed out' -and $output -match 'BEGIN Ensure-BsrSu') 'hung extraction preserves the last reached stage and returns failure'
+    $env:SELF=$debug
     Check (@(Get-ChildItem -LiteralPath $temp -Directory -Filter 'bsr_diag_probe_*').Count -eq 0 -and [IO.File]::ReadAllText($sentinel) -ceq 'keep') 'parent cleans timed-out extraction without deleting a pre-existing rooter cache'
 
     # Missing markers fail before any extraction or runtime actions.

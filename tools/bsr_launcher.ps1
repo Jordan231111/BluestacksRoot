@@ -1,9 +1,10 @@
 # Embedded entry point for blueStackRoot.cmd. No repository files are required.
+param([string]$DistributionText)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $selfPath = $env:BSR_SELF
 $homeDir = Split-Path -Parent $selfPath
-$selfText = [IO.File]::ReadAllText($selfPath)
+$selfText = if ($DistributionText) { $DistributionText } else { [IO.File]::ReadAllText($selfPath) }
 
 function Get-LauncherBlock([string]$Name) {
     $begin = '__BSR_' + $Name + '_BEGIN__'
@@ -24,7 +25,7 @@ $configPath = Join-Path $homeDir 'bluestacksconfig.txt'
 $script:customPath = if (Test-Path -LiteralPath $configPath) { ([IO.File]::ReadAllText($configPath)).Trim() } else { '' }
 $script:installDir = ''; $script:dataDir = ''; $userDef = ''
 $records = @(Get-RegBlueStacksRecords)
-if ($records.Count) {
+if ($records.Count -eq 1) {
     $script:installDir = $records[0].InstallDir
     $script:dataDir = $records[0].DataDir
     $userDef = $records[0].UserDefinedDir
@@ -36,8 +37,6 @@ if ($customData) { $script:dataDir = $customData }
 $script:scriptsDir = $null
 $script:enginePath = $null
 $script:magiskPath = $null
-$addedExclusions = New-Object System.Collections.Generic.List[string]
-
 function Initialize-LauncherScripts {
     if ($script:enginePath -and (Test-Path -LiteralPath $script:enginePath)) { return }
     $script:scriptsDir = Join-Path ([IO.Path]::GetTempPath()) ('bsr_launcher_' + [guid]::NewGuid().ToString('N'))
@@ -77,18 +76,6 @@ function Resolve-LauncherPaths([string]$Base) {
     if ($paths['BSR_INSTANCE'] -notmatch '^[A-Za-z0-9_]+$') { throw 'Invalid resolved instance identifier.' }
     $script:installDir = $paths['BSR_INSTALL']; $script:dataDir = $paths['BSR_DATADIR']
     return $paths
-}
-
-function Add-LauncherExclusions([string]$DataRoot) {
-    try {
-        $current = @((Get-MpPreference -ErrorAction Stop).ExclusionPath)
-        foreach ($path in @($homeDir,$DataRoot,(Join-Path $env:TEMP 'bsr_work'))) {
-            if ($path -and $current -notcontains $path -and $addedExclusions -notcontains $path) {
-                Add-MpPreference -ExclusionPath $path -ErrorAction Stop
-                $addedExclusions.Add($path)
-            }
-        }
-    } catch { } # Defender can be absent or centrally managed.
 }
 
 function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
@@ -162,7 +149,6 @@ function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
 
 function Invoke-LauncherAction([string]$Base, [switch]$Undo, [switch]$Full) {
     $paths = Resolve-LauncherPaths $Base
-    Add-LauncherExclusions $paths['BSR_DATADIR']
     $action = if ($Undo) { 'Undo' } else { 'Auto' }
     $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$script:magiskPath,'-Action',$action,
         '-SelfCmd',$selfPath,'-Engine',$script:enginePath,'-Instance',$paths['BSR_INSTANCE'],
@@ -190,6 +176,7 @@ function Invoke-LauncherAction([string]$Base, [switch]$Undo, [switch]$Full) {
 
 # The guard supports fixture tests without showing a menu or launching an instance.
 if ($MyInvocation.InvocationName -ne '.') {
+    $menuExitCode=0
     try {
         while ($true) {
             Show-LauncherMenu
@@ -214,8 +201,9 @@ if ($MyInvocation.InvocationName -ne '.') {
                         if ($path) {
                             $newInstall=Get-InstallRootFromPath $path; $newData=Get-DataRootFromPath $path
                             if (-not $newInstall -and -not $newData) { throw 'That path is not a BlueStacks install or data folder.' }
-                            $script:customPath=Normalize-DiscoveryPath $path
-                            Write-BsrTextFile $configPath $script:customPath
+                            $savedPath=Normalize-DiscoveryPath $path
+                            Write-BsrTextFile $configPath $savedPath
+                            $script:customPath=$savedPath
                             if ($newInstall) { $script:installDir=$newInstall }
                             if ($newData) { $script:dataDir=$newData }
                             Say 'Saved to bluestacksconfig.txt.' Green
@@ -223,11 +211,11 @@ if ($MyInvocation.InvocationName -ne '.') {
                     }
                     default { Say 'Invalid option -- type a number shown in the menu.' Yellow; continue }
                 }
-            } catch { Say "[!] $($_.Exception.Message)" Red }
+                $menuExitCode=0
+            } catch { $menuExitCode=1; Say "[!] $($_.Exception.Message)" Red }
             [void](Read-Host 'Press Enter to return to the menu')
         }
     } finally {
-        foreach ($path in $addedExclusions) { try { Remove-MpPreference -ExclusionPath $path -ErrorAction Stop } catch { } }
         if ($scriptsDir) {
             $resolved=[IO.Path]::GetFullPath($scriptsDir)
             $parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\'
@@ -237,4 +225,5 @@ if ($MyInvocation.InvocationName -ne '.') {
             }
         }
     }
+    exit $menuExitCode
 }

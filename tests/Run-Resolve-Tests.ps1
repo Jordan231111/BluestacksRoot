@@ -71,6 +71,7 @@ function New-FakeInstall([string]$tag = 'install') {
     $script:Made.Add($root)
     return (Long $root)
 }
+try {
 $script:FakeInstall = New-FakeInstall
 function Resolve-Map([string]$dataDir, [string]$base, [string]$customPath = '') {
     $args = @('-Action', 'Resolve', '-DataDir', $dataDir, '-InstallDir', $script:FakeInstall, '-Base', $base)
@@ -119,6 +120,22 @@ $m2 = Resolve-Map (New-FakeData 'Rvc64_3' @{ 'status.adb_port' = '5585' }) 'Rvc6
 Eq 'Resolve(clone): instance' 'Rvc64_3' $m2['BSR_INSTANCE']
 Eq 'Resolve(clone): master'   'Rvc64'   $m2['BSR_MASTER']
 
+$cloneDir=Join-Path $d1 'Engine\Pie64_2'
+[void][IO.Directory]::CreateDirectory($cloneDir)
+[IO.File]::WriteAllText((Join-Path $cloneDir 'Pie64_2.bstk'),'<HardDisk location="../Pie64/Root.vhd" type="Readonly"/>')
+[void][IO.Directory]::CreateDirectory((Join-Path $d1 'Logs'))
+$logPath=Join-Path $d1 'Logs\Player.log'
+[IO.File]::WriteAllLines($logPath,@(
+    '2026-12-01 11:00:00.000-0500 101 1 PLR Pie64_2 [StartingKernel] starting',
+    '2026-12-01 11:00:01.000-0500 101 1 PLR Pie64_2 [Ready] master disk at Pie64',
+    '2026-12-01 11:00:02.000-0500 102 2 PLR Pie64 [Ready] peer background activity'
+))
+$recent=Resolve-Map $d1 'Pie64'
+Eq 'most recent startup wins over mentions and peer activity' 'Pie64_2' $recent.BSR_INSTANCE
+Eq 'clone keeps its declared shared disk' $m1.BSR_VHD $recent.BSR_VHD
+$explicit=Eng @('-Action','Resolve','-Base','Pie64','-Instance','Pie64','-DataDir',$d1,'-InstallDir',$script:FakeInstall)
+Ok 'explicit selection overrides recent clone' ($explicit -contains 'BSR_INSTANCE=Pie64')
+
 Write-Host "`n=== ADB PORT resolution (engine Resolve -- NOT hardcoded 5555) ===" -ForegroundColor Cyan
 Eq 'engine: status.adb_port wins'                  '5585' (Resolve-Map (New-FakeData 'Rvc64' @{ 'status.adb_port' = '5585' } 'p') 'Rvc64')['BSR_ADBPORT']
 Eq 'engine: falls back to adb_port if no status'   '5595' (Resolve-Map (New-FakeData 'Rvc64' @{ 'adb_port' = '5595' } 'p') 'Rvc64')['BSR_ADBPORT']
@@ -126,6 +143,25 @@ Eq 'engine: defaults to 5555 when neither present' '5555' (Resolve-Map (New-Fake
 
 Write-Host "`n=== ADB PORT candidates (orchestrator, dot-sourced) ===" -ForegroundColor Cyan
 . $Magisk   # dispatch guard => nothing boots; functions become available
+& {
+    function Get-RegBlueStacksRecords {
+        [pscustomobject]@{DataDir=$d1;InstallDir=$script:FakeInstall;UserDefinedDir=$null}
+        [pscustomobject]@{DataDir=$script:customData;InstallDir=$script:installOverride;UserDefinedDir=$null}
+    }
+    function Get-RuntimeInstallRoots { throw 'unexpected runtime lookup' }
+    $layout=Resolve-BsrLayout -CustomPath $customData -InstallDir $script:FakeInstall
+    Eq 'a paired registry install wins over stale hints' $installOverride $layout.Install
+    $layout=Resolve-BsrLayout -CustomPath $installOverride -DataDir $d1
+    Eq 'an install override retains the paired data folder' $customData $layout.Data
+    $reason='';try{Resolve-BsrLayout | Out-Null}catch{$reason=$_.Exception.Message}
+    Ok 'ambiguous data roots require selection' ($reason -match 'Multiple')
+}
+foreach($bad in '0','65536','123junk','-1','124"tail','999999999999'){
+    $ports=Get-BsrConfiguredPorts ('bst.instance.Pie64.status.adb_port="'+$bad+'"') 'Pie64'
+    Ok "malformed port rejected: $bad" (-not $ports.Status)
+}
+$ports=Get-BsrConfiguredPorts "bst.instance.Pie64.adb_port=06001`r`nbst.instance.Pie64_1.status.adb_port=6100" 'Pie64'
+Ok 'canonicalize an out-of-band assigned port and ignore peers' ($ports.Assigned -ceq '6001' -and -not $ports.Status)
 
 Write-Host "`n=== log privacy redaction ===" -ForegroundColor Cyan
 Eq 'redact: Windows user profile segment' 'C:\Users\xxxxx\Documents\BluestacksRoot\log.txt' (Redact-UserPath 'C:\Users\Alice\Documents\BluestacksRoot\log.txt')
@@ -221,8 +257,9 @@ Ok 'path policy: no ProgramFiles-based BlueStacks fallback' ($pathText -notmatch
 Ok 'path policy: no ProgramData-based BlueStacks fallback' ($pathText -notmatch '(?i)Join-Path\s+\$env:ProgramData\s+[''"]BlueStacks')
 Ok 'path policy: no batch %ProgramData% BlueStacks fallback' ($pathText -notmatch '(?i)%ProgramData%[\\/]BlueStacks')
 
-# ---- cleanup ----
-foreach ($d in $script:Made) { Remove-BsrTestDirectory $d }
+} finally {
+    foreach ($d in $script:Made) { Remove-BsrTestDirectory $d }
+}
 
 Write-Host ""
 Write-Host ("RESULT: {0} passed, {1} failed" -f $script:pass, $script:fail) -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })

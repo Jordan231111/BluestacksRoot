@@ -233,6 +233,11 @@ Check ($r.Code -eq 0 -and $c1 -and $c2 -and $c3 -and $c4 -and $c5) "ConfRoot set
 $cbytes = [IO.File]::ReadAllBytes($conf)
 $noBom = -not ($cbytes.Length -ge 3 -and $cbytes[0] -eq 0xEF -and $cbytes[1] -eq 0xBB -and $cbytes[2] -eq 0xBF)
 Check $noBom "ConfRoot writes UTF-8 WITHOUT a BOM (BlueStacks-safe)"
+Check (Test-Path -LiteralPath "$conf.bak" -PathType Leaf) 'default configuration edits preserve the automatic backup'
+$disposableConf=Join-Path $work 'disposable.conf'
+[IO.File]::WriteAllText($disposableConf,$confText)
+$withoutCopy=Run-Engine @('-Action','ConfUnroot','-Conf',$disposableConf,'-Instance','Rvc64','-NoBackup')
+Check ($withoutCopy.Code -eq 0 -and -not (Test-Path -LiteralPath "$disposableConf.bak")) 'explicit disposable mode skips this configuration backup only'
 $r = Run-Engine @('-Action', 'ConfUnroot', '-Conf', $conf, '-Instance', 'Rvc64')
 $t = Get-Content -LiteralPath $conf -Raw
 Check ($r.Code -eq 0 -and ($t -match 'bst\.instance\.Rvc64\.enable_root_access="0"') -and ($t -match 'bst\.feature\.rooting="0"')) "ConfUnroot reverts flags to 0"

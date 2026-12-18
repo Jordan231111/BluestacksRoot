@@ -39,6 +39,42 @@ try {
     Write-BsrDiskRegion $carve $disk 512 1024
     Check ((Get-FileHash -LiteralPath $disk).Hash -eq $before) 'aligned region copy round-trips byte-for-byte'
 
+    & {
+        $image=@{ImagePath=$disk;StorageType='VHD'}
+        $current=@{Attached=$true;Number=7}
+        $partitions=@([pscustomobject]@{PartitionNumber=1;Offset=1MB;Size=64MB})
+        function Get-DiskImage { $current }
+        function Get-Disk { [pscustomobject]@{PartitionStyle='MBR'} }
+        function Get-Partition { $partitions }
+        function Read-BsrDeviceBytes { ,([byte[]](0x53,0xEF)) }
+        $target=Get-Ext4Target 7 '\\.\PhysicalDrive7'
+        Assert-BsrDiskTarget $image 7 $target
+        Check ($target.Length -eq 64MB) 'same attachment and partition still verified before writeback'
+        $current.Attached=$false
+        Expect-Failure {Assert-BsrDiskTarget $image 7 $target} 'attachment changed' 'detach during staging rejects writeback'
+        $current.Attached=$true;$current.Number=8
+        Expect-Failure {Assert-BsrDiskTarget $image 7 $target} 'attachment changed' 'disk renumbering rejects writeback'
+        $current.Number=7;$partitions[0].Offset=2MB
+        Expect-Failure {Assert-BsrDiskTarget $image 7 $target} 'mapping changed' 'partition movement rejects writeback'
+        $partitions += [pscustomobject]@{PartitionNumber=2;Offset=68MB;Size=32MB}
+        Expect-Failure {Get-Ext4Target 7 '\\.\PhysicalDrive7'} 'Multiple ext4' 'ambiguous partitions never select the first match'
+    }
+
+    & {
+        $directory=Join-Path $work 'Engine\Pie64_8'
+        [void][IO.Directory]::CreateDirectory($directory)
+        $layout=Join-Path $directory 'Pie64_8.bstk'
+        $master=Join-Path $work 'Engine\Pie64\Root.vhd'
+        [IO.File]::WriteAllText($layout,'<root><!-- location="WrongRoot.vhd" --><HardDisk location="Data.vhdx"/></root>')
+        Check ((Get-BsrRootImage $work Pie64_8) -eq $master) 'clone without a root declaration uses the master'
+        [IO.File]::WriteAllText($layout,'<HardDisk location="../Pie64_7/Root.vhd"/>')
+        Expect-Failure {Get-BsrRootImage $work Pie64_8} 'another instance' 'a clone cannot redirect a disk edit to a peer'
+        [IO.File]::WriteAllText($layout,'<root><Disk location="../Pie64/Root.vhd"/><Disk location="Root.vhd"/></root>')
+        Expect-Failure {Get-BsrRootImage $work Pie64_8} 'Conflicting' 'conflicting disk declarations are rejected'
+        [IO.File]::WriteAllText($layout,'<HardDisk location="Root.vhd"/>')
+        Check ((Get-BsrRootImage $work Pie64_8) -eq (Join-Path $directory 'Root.vhd')) 'a missing declared image never falls through to the master'
+    }
+
     # A real process reports the argv/cwd it received. The same file then gets a
     # temporary execute-deny ACE to reproduce Win32 5 without touching BlueStacks.
     $exe=Join-Path $work 'HD-Player.exe'
@@ -75,6 +111,9 @@ try {
     try {
         $acl.AddAccessRule($deny);Set-Acl -LiteralPath $exe -AclObject $acl
         Expect-Failure {Start-BsrPlayer $exe Rvc64} 'Win32=5' 'execute denial retains the native Windows error'
+        $native=$null
+        try {Start-BsrPlayer $exe Rvc64 | Out-Null} catch {$native=Get-BsrNativeError $_}
+        Check ($native -eq 5) 'issue 40 retains the native code in the exception chain for diagnostics'
     } finally {Set-Acl -LiteralPath $exe -AclObject $oldAcl}
 
     $command=". '$($library.Replace("'","''"))'; `$env:PSModulePath=''; Get-BsrPlayerDiagnostics '$($exe.Replace("'","''"))'"
@@ -90,11 +129,11 @@ try {
         function Ensure-MagiskApk {}
         function Ensure-BsrSu {}
         function Ensure-Debugfs {}
-        function Kill-BlueStacks {}
+        function Stop-BlueStacksForOfflineEdit {}
         function Mount-BsrDisk {throw 'PRECHECK_PROVIDER_MISSING'}
-        function Set-ConfKey {$script:hostMutated=$true}
-        function Copy-Item {$script:hostMutated=$true}
-        function powershell.exe {$script:hostMutated=$true}
+        function Set-ConfKeys {$script:hostMutated=$true}
+        function Copy-BsrBackupOnce {$script:hostMutated=$true}
+        function Invoke-BsrNative {$script:hostMutated=$true}
         Expect-Failure {Do-Prep} 'PRECHECK_PROVIDER_MISSING' 'mount failure aborts the offline preflight'
         Check (-not $script:hostMutated) 'mount failure leaves the player, conf, and backups unchanged'
     }

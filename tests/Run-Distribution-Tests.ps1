@@ -14,8 +14,12 @@ try{
     [IO.File]::Copy((Join-Path $repo 'blueStackRoot.cmd'),$cmdFile)
     [IO.File]::Copy((Join-Path $repo 'debug.cmd'),$debugFile)
     $before=Get-BsrFileHash $cmdFile
+    $beforeDiagnostic=Get-BsrFileHash $debugFile
     $build=Run-Ps @((Join-Path $repo 'tools\reembed.ps1'),'-Cmd',$cmdFile,'-Diagnostic',$debugFile)
     Check ($build.ExitCode -eq 0 -and (Get-BsrFileHash $cmdFile) -ceq $before) "source rebuild is byte-identical ($($build.Output))"
+    Check ((Get-BsrFileHash $debugFile) -ceq $beforeDiagnostic) 'diagnostic and trusted probe rebuild byte-for-byte'
+    $same=Run-Ps @((Join-Path $repo 'tools\reembed.ps1'),'-Cmd',$cmdFile,'-Diagnostic',$cmdFile)
+    Check ($same.ExitCode -ne 0 -and (Get-BsrFileHash $cmdFile) -ceq $before) 'same path for both outputs is rejected before publication'
     $badSource=Join-Path $work 'invalid.ps1';[IO.File]::WriteAllText($badSource,'function {')
     $bad=Run-Ps @((Join-Path $repo 'tools\reembed.ps1'),'-Cmd',$cmdFile,'-Diagnostic',$debugFile,'-Magisk',$badSource)
     Check ($bad.ExitCode -ne 0 -and (Get-BsrFileHash $cmdFile) -ceq $before) 'invalid source leaves the existing distribution intact'
@@ -25,6 +29,8 @@ try{
     $duplicate=[Text.Encoding]::ASCII.GetBytes("__BSR_TEST_BEGIN__`na`n__BSR_TEST_BEGIN__`nb`n__BSR_TEST_END__`n")
     $reason='';try{Get-BsrBlockBounds $duplicate 'TEST'|Out-Null}catch{$reason=$_.Exception.Message}
     Check ($reason -match 'Duplicate') 'duplicate marker blocks are rejected'
+    $badLine=[Text.Encoding]::ASCII.GetBytes("__BSR_TEST_BEGIN__`rtrailer`nx`n__BSR_TEST_END__`n")
+    Check ((Find-BsrMarker $badLine '__BSR_TEST_BEGIN__') -eq -1) 'embedded CR does not end a marker line'
     $apk=Join-Path $repo 'Working Example & Fix\MagiskMyStableBuild.apk'
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $rebuilt=Run-Ps @((Join-Path $repo 'tools\reembed-apk.ps1'),'-Cmd',$cmdFile,'-Apk',$apk)
@@ -51,14 +57,8 @@ try{
         $script:customPath=$layout;$script:installDir=$fakeInstall;$script:dataDir=$layout
         $paths=Resolve-LauncherPaths 'Pie64'
         Check ($paths.BSR_DATADIR -ceq $layout -and $paths.BSR_INSTALL -ceq $fakeInstall -and $paths.BSR_INSTANCE -ceq 'Pie64') 'custom paths containing spaces, brackets, apostrophes, ampersands, ! and Unicode round-trip through the extracted engine'
-        & {
-            $script:added=New-Object System.Collections.Generic.List[string]
-            function Get-MpPreference {[pscustomobject]@{ExclusionPath=@($homeDir)}}
-            function Add-MpPreference([string]$ExclusionPath){$script:added.Add($ExclusionPath)}
-            Add-LauncherExclusions $layout
-            Add-LauncherExclusions $layout
-            Check ($added.Count -eq 2 -and $added -notcontains $homeDir -and $addedExclusions -notcontains $homeDir) 'existing Defender exclusions are preserved and new entries are tracked once'
-        }
+        $launcher=Get-BsrEmbeddedText ([IO.File]::ReadAllBytes($cmdFile)) 'LAUNCHER'
+        Check ($launcher -notmatch '\b(?:Add|Set|Remove)-MpPreference\b') 'launcher leaves Windows protection settings unchanged, even on interruption'
     }finally{
         $env:BSR_SELF=$originalSelf
         if($script:scriptsDir){
@@ -82,6 +82,14 @@ try{
             if(-not $process.WaitForExit(20000)){$process.Kill();throw 'Standalone menu did not exit.'}
             $menu=$out.GetAwaiter().GetResult();$errors=$err.GetAwaiter().GetResult()
             Check ($process.ExitCode -eq 0 -and $menu -match 'Android 13' -and -not $errors) "standalone .cmd menu opens and exits from a special-character path ($errors)"
+        }finally{$process.Dispose()}
+        $process=[Diagnostics.Process]::Start($info)
+        try{
+            $out=$process.StandardOutput.ReadToEndAsync();$err=$process.StandardError.ReadToEndAsync()
+            $process.StandardInput.WriteLine("8`r`nZ:\missing_bsr_fixture`r`n`r`n0");$process.StandardInput.Close()
+            if(-not $process.WaitForExit(20000)){$process.Kill();throw 'Standalone failure fixture did not exit.'}
+            $menu=$out.GetAwaiter().GetResult()
+            Check ($process.ExitCode -ne 0 -and $menu -match 'not a BlueStacks install') 'exiting after a failed operation reports failure to the batch caller'
         }finally{$process.Dispose()}
     }else{Write-Host '[SKIP] elevated batch bootstrap (embedded launcher was exercised without UAC)'}
 }catch{$fail++;Write-Host "[FAIL] $_";Write-Host $_.ScriptStackTrace}

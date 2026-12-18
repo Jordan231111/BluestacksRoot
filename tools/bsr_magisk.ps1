@@ -60,7 +60,7 @@ function Get-SelfText($path){
 function Extract-Block($cmdPath,$begTok,$endTok){
     $t=Get-SelfText $cmdPath
     $b="__BSR_${begTok}_"+"BEGIN__"; $e="__BSR_${endTok}_"+"END__"
-    $i=$t.IndexOf($b); $j=$t.IndexOf($e)
+    $i=$t.IndexOf($b,[StringComparison]::Ordinal); $j=$t.IndexOf($e,[StringComparison]::Ordinal)
     if($i -lt 0 -or $j -le $i){ return $null }
     $i=$t.IndexOf([char]10,$i)+1
     $t.Substring($i,$j-$i)
@@ -101,32 +101,27 @@ function Get-DataRoot($reg){
 }
 # Keep the public test/developer helper names while using one discovery implementation.
 function Get-InstallRoot([string]$value){ Get-InstallRootFromPath $value }
-function Same-Path([string]$a,[string]$b){ Test-SamePath $a $b }
 
-function Resolve-InstallRoot([string]$preferred,$records,[string]$dataRoot){
-    foreach($record in @($records)){
-        $rd=Get-RecordDataRoot $record; $ri=Get-InstallRoot $record.InstallDir
-        if($ri -and $rd -and (Same-Path $rd $dataRoot)){return $ri}
-    }
-    $p=Get-InstallRoot $preferred;if($p){return $p}
-    $valid=New-Object System.Collections.Generic.List[string]
-    foreach($r in @(Get-RuntimeInstallRoots)){if($r-and-not($valid-contains$r)){[void]$valid.Add($r)}}
-    foreach($record in @($records)){$p=Get-InstallRoot $record.InstallDir;if($p-and-not($valid-contains$p)){[void]$valid.Add($p)}}
-    if($valid.Count-eq1){return $valid[0]}
-    if($valid.Count-gt1){throw "Multiple marker-valid BlueStacks installations were found and none matches the selected data folder. Use option 8 to select the intended install folder."}
-    $null
+# Pure unit tests dot-source without a host. A real invocation resolves the
+# same layout as the launcher and diagnostic, including an explicit override.
+$DataRoot=$null
+if ($MyInvocation.InvocationName -ne '.' -or $Conf -or $Install) {
+    if ($Instance -cnotmatch '^[A-Za-z0-9_]+$') { throw 'Invalid BlueStacks instance identifier.' }
+    if ($Conf -and -not [IO.File]::Exists($Conf)) { throw "Configuration file missing: $Conf" }
+    if ($Install -and -not (Get-InstallRootFromPath $Install)) { throw "Invalid installation folder: $Install" }
+    $dataHint=if($Conf){Split-Path -Parent $Conf}
+    $layout=Resolve-BsrLayout -DataDir $dataHint -InstallDir $Install
+    $DataRoot=$layout.Data
+    if ($Conf -and -not (Test-SamePath $dataHint $DataRoot)) { throw 'Configuration and resolved data folder disagree.' }
+    if ($Install -and -not (Test-SamePath $Install $layout.Install)) { throw 'Requested installation does not match the selected data folder.' }
+    $Install=$layout.Install
 }
-
-$regRecords=@(Get-RegBlueStacksRecords)
-$reg=if($regRecords.Count){$regRecords[0]}else{$null}
-$DataRoot=if($Conf -and (Test-Path -LiteralPath $Conf)){Split-Path -Parent $Conf}else{Get-RecordDataRoot $reg}
-$Install=Resolve-InstallRoot $Install $regRecords $DataRoot
 if (-not $Engine)  { $Engine  = Join-Path $Here 'bsr_engine.ps1' }
 if (-not $Debugfs) {
     foreach($c in @((Join-Path $Here 'debugfs\debugfs.exe'), (Join-Path $script:WorkDir 'debugfs\debugfs.exe'))){ if(Test-Path -LiteralPath $c){ $Debugfs=$c; break } }
 }
 if (-not $Conf -and $DataRoot)    { $Conf = Join-Path $DataRoot 'bluestacks.conf' }
-if (-not $Vhd -and $Instance -and $DataRoot) { $Vhd = Join-Path $DataRoot "Engine\$Instance\Root.vhd" }
+if (-not $Vhd -and $Instance -and $DataRoot) { $Vhd = Get-BsrRootImage $DataRoot $Instance }
 $PlayerLog = if($DataRoot){Join-Path $DataRoot 'Logs\Player.log'}else{$null}   # host-side boot-phase log
 # Resolve BlueStacks' OWN adb (HD-Adb.exe). We deliberately do NOT fall back to a system adb.exe:
 # mixing a system adb (e.g. Android SDK platform-tools v1.0.41) with BlueStacks' HD-Adb (v1.0.36)
@@ -138,7 +133,6 @@ function Resolve-HdAdb {
         $p=Join-Path $Install 'HD-Adb.exe'
         if(Test-Path -LiteralPath $p){return (Resolve-Path -LiteralPath $p).Path}
     }
-    $g = Get-Command 'HD-Adb.exe' -ErrorAction SilentlyContinue; if($g){ return $g.Source }
     return $null
 }
 $Adb    = Resolve-HdAdb
@@ -188,8 +182,9 @@ function Get-BlockBytes($tok){
     if(-not ($SelfCmd -and (Test-Path -LiteralPath $SelfCmd))){ throw "no -SelfCmd path: cannot read the embedded $tok payload." }
     $b64 = Extract-Block $SelfCmd $tok $tok
     if($null -eq $b64){ Fail-Damaged $tok }                                    # BEGIN/END marker gone -> truncated
-    $b64 = ($b64 -replace '\s','')
-    if($b64.Length -lt 16 -or ($b64.Length % 4) -ne 0){ Fail-Damaged $tok }    # not a valid base64 length
+    # FromBase64String accepts the line wrapping and validates the encoded
+    # length. Avoid another full string allocation for the 16 MB APK block.
+    if($b64.Length -lt 16){ Fail-Damaged $tok }
     try { return ,([Convert]::FromBase64String($b64)) } catch { Fail-Damaged $tok }
 }
 function Ensure-Debugfs {
@@ -390,22 +385,28 @@ function Read-DeviceBytes($dev,$off,$cnt){ return ,(Read-BsrDeviceBytes $dev $of
 function Copy-DeviceToFile($dev,$start,$len,$out){ Copy-BsrDiskRegion $dev $start $len $out }
 function Copy-FileToDevice($inf,$dev,$start,$length){ Write-BsrDiskRegion $inf $dev $start $length }
 
-function Kill-BlueStacks {
-    # Kill ONLY BlueStacks-owned processes (names start with HD-, Bstk, or BlueStacks):
-    # HD-Player/Adb/Agent/MultiInstanceManager/CommonLoader, BstkSVC, BlueStacksHelper/Web/Services...
-    # This is scoped (no unrelated services are touched) and complete (BstkSVC holds the .bstk/conf
-    # lock, so it MUST go or config edits won't persist -- verified). BlueStacks 5 has no auto-restart
-    # Windows service, so killing the processes is sufficient. Wait only as long as needed: a slow
-    # HD-Player shutdown can leave the old adb listener bound for a few seconds, which makes the next
-    # boot rebind to a different live port.
-    $killed = Get-Process -EA SilentlyContinue | Where-Object { $_.Name -match '^(HD-|Bstk|BlueStacks)' }
-    if($killed){ $killed | Stop-Process -Force -EA SilentlyContinue }
-    $sw=[Diagnostics.Stopwatch]::StartNew()
-    do{
-        Start-Sleep 1
-        $left = @(Get-Process -EA SilentlyContinue | Where-Object { $_.Name -match '^(HD-|Bstk|BlueStacks)' })
-    }while($left.Count -gt 0 -and $sw.Elapsed.TotalSeconds -lt 20)
-    if($left.Count){ throw "BlueStacks processes are still running: $($left.Name -join ', '). No offline edits started." }
+function Stop-BlueStacksForOfflineEdit {
+    # A clone shares its master with other players. Never interrupt a peer or
+    # proceed with writes if a running player cannot be positively identified.
+    $targets = @(Get-BsrInstanceProcesses $Instance $PlayerLog)
+    $running = @(Get-Process -Name HD-Player -ErrorAction SilentlyContinue)
+    foreach ($process in $running) {
+        if ($targets.Count -ne 1 -or $targets[0].Id -ne $process.Id -or $targets[0].StartTime -ne $process.StartTime) {
+            throw "Another or unidentified BlueStacks player is running (PID $($process.Id)). Close other instances before editing shared files."
+        }
+    }
+    Stop-BsrProcesses $running
+    # BstkSVC holds the configuration lock. Do not stop unrelated processes,
+    # other installations or an ADB server that belongs to another session.
+    $servicePath = Join-Path $Install 'BstkSVC.exe'
+    $services = @(Get-Process -Name BstkSVC -ErrorAction SilentlyContinue | Where-Object {
+        if (-not $_.Path) { throw 'Cannot verify BstkSVC ownership. Close BlueStacks before retrying.' }
+        Test-SamePath $_.Path $servicePath
+    })
+    Stop-BsrProcesses $services
+    if (Get-Process -Name HD-Player -ErrorAction SilentlyContinue) {
+        throw 'A player started during shutdown. No offline edit will be attempted.'
+    }
 }
 
 # Run a debugfs command-list against an ext4 image file; returns combined output.
@@ -428,8 +429,7 @@ function With-RootVhdExt4([scriptblock]$edit,[bool]$writeBack){
     try{
         Say "[*] attach $Vhd (RW)..." Cyan
         $mounted=Mount-BsrDisk $Vhd -ReadOnly:(-not $writeBack)
-        $dn=$null; for($i=0;$i -lt 20;$i++){ $di=Get-DiskImage -ImagePath $Vhd -StorageType $mounted.StorageType -EA Stop; if($di.Number -ne $null){$dn=$di.Number;break}; Start-Sleep -Milliseconds 250 }
-        if($null -eq $dn){ throw 'no disk number' }
+        $dn=Get-BsrMountedDiskNumber $mounted
         $tgt=Get-Ext4Target $dn "\\.\PhysicalDrive$dn"
         if(-not $tgt){ throw 'no ext4 partition (0xEF53) in Root.vhd' }
         Say "[*] ext4 device=$($tgt.Device) size=$([Math]::Round($tgt.Length/1GB,2))GB"
@@ -439,10 +439,11 @@ function With-RootVhdExt4([scriptblock]$edit,[bool]$writeBack){
         $ok = & $edit $img
         if($writeBack -and $ok -is [bool] -and $ok){
             Say "[*] write modified ext4 back into Root.vhd..." Cyan
+            Assert-BsrDiskTarget $mounted $dn $tgt
             Copy-FileToDevice $img $tgt.Device $tgt.Start $tgt.Length
             Say "[+] Root.vhd updated." Green
         } elseif($writeBack){
-            Say "[!] edit reported failure -- NOT writing back (Root.vhd unchanged)." Red
+            throw 'Offline edit did not report a single successful verification. Root.vhd was not written.'
         }
         return $ok
     } finally {
@@ -484,9 +485,9 @@ function Get-AdbServerPortState{ Get-BsrAdbServerPortState $Adb }
 # on a candidate port is skipped, so we never collide with it and never kill it. A private-band
 # ANDROID_ADB_SERVER_PORT override wins, but the shared default 5037 is ignored. 15037..15057 gives
 # 21 ports of headroom.
-function Resolve-AdbServerPort{
+function Resolve-AdbServerPort([switch]$RequireFree){
     $state = if($Script:AdbServerPortProbe){ & $Script:AdbServerPortProbe } else { Get-AdbServerPortState }
-    Select-BsrAdbServerPort $state
+    Select-BsrAdbServerPort $state -RequireFree:$RequireFree
 
 }
 # Force HD-Adb onto our resolved private server port so a DIFFERENT-version system adb on the default
@@ -495,10 +496,10 @@ function Resolve-AdbServerPort{
 # fully-booted instance still trips Boot-And-Wait's "did not become adb-reachable" throw. A private
 # port also gives us a clean transport table (no stale 'offline' devices). HD-Adb honours the env var.
 function Initialize-AdbServer{
-    if(-not $Script:AdbServerInit){ $env:ANDROID_ADB_SERVER_PORT = Resolve-AdbServerPort }
-    if(-not (Test-Path -LiteralPath $Adb)){ return }
-    if(-not $Script:AdbServerInit){ Stop-BsrAdbServer $Adb; $Script:AdbServerInit=$true }  # clean slate on OUR port
-    Adb @('start-server') *>$null   # idempotent; also revives the server after Kill-BlueStacks nukes HD-Adb
+    if(-not $Script:AdbServerInit){ $env:ANDROID_ADB_SERVER_PORT = Resolve-AdbServerPort -RequireFree }
+    $reply = Adb @('start-server')
+    if ($script:LastAdbExitCode) { throw "Could not start the private ADB server: $reply" }
+    $Script:AdbServerInit=$true
 }
 
 # Test seam: the unit tests dot-source this file and set $Script:LiveAdbPortProbe to a scriptblock so
@@ -544,8 +545,8 @@ function Get-PlayerLogNew {
 # Player.log line "<instance> [<phase>]" and the phase walks StartingKernel -> StartingAndroid -> Ready.
 # Ready = fully booted (home launcher up); Alive = any phase line for THIS instance (cheap liveness a false
 # WMI command-line read cannot contradict, so it stops the endless relaunch on a slow boot).
-function Test-PlayerLogReady([string]$name=$Instance){ $t=Get-PlayerLogNew; if(-not $t){ return $false }; [bool]($t -match ('(?im)\s'+[regex]::Escape($name)+'\s+\[Ready\]')) }
-function Test-PlayerLogAlive([string]$name=$Instance){ $t=Get-PlayerLogNew; if(-not $t){ return $false }; [bool]($t -match ('(?im)\s'+[regex]::Escape($name)+'\s+\[(StartingKernel|StartingAndroid|Ready|Stopping)\]')) }
+function Test-PlayerLogReady([string]$name=$Instance,[string]$t=(Get-PlayerLogNew)){ if(-not $t){ return $false }; [bool]($t -match ('(?im)\s'+[regex]::Escape($name)+'\s+\[Ready\]')) }
+function Test-PlayerLogAlive([string]$name=$Instance,[string]$t=(Get-PlayerLogNew)){ if(-not $t){ return $false }; [bool]($t -match ('(?im)\s'+[regex]::Escape($name)+'\s+\[(StartingKernel|StartingAndroid|Ready|Stopping)\]')) }
 
 # Candidate adb ports for THIS instance, in priority order. status.adb_port is the runtime port
 # BlueStacks writes on boot; adb_port is the Multi-Instance Manager's assigned port (clones get
@@ -554,21 +555,20 @@ function Test-PlayerLogAlive([string]$name=$Instance){ $t=Get-PlayerLogNew; if(-
 # NEVER hardcoded to a single value; Boot-And-Wait tries each AND verifies identity, so a stale conf
 # value or a foreign emulator on a port can't mislead.
 function Get-AdbPortCandidates([string[]]$LivePorts){
-    $cands=New-Object System.Collections.Generic.List[string]
+    $configured = @()
     if($Conf -and (Test-Path -LiteralPath $Conf)){
         try{
-            $ct=[IO.File]::ReadAllText($Conf); $esc=[regex]::Escape($Instance)
-            foreach($key in @('status\.adb_port','adb_port')){
-                $m=[regex]::Match($ct,'(?im)^\s*bst\.instance\.'+$esc+'\.'+$key+'\s*=\s*"?(\d+)"?')
-                if($m.Success){ [void]$cands.Add($m.Groups[1].Value) }
-            }
-        }catch{}
+            $ports = Get-BsrConfiguredPorts ([IO.File]::ReadAllText($Conf)) $Instance
+            $configured = @($ports.Status, $ports.Assigned)
+        }catch{} # Only a current, owned listener can ever be selected.
     }
     if(-not $PSBoundParameters.ContainsKey('LivePorts')){ $LivePorts = @(Get-LiveAdbPorts) }
-    foreach($lp in $LivePorts){ [void]$cands.Add($lp) }   # live bound ports rescue a stale conf
-    [void]$cands.Add('5555')
-    $seen=@{}; $out=New-Object System.Collections.Generic.List[string]; foreach($c in $cands){ $portNumber=0; if([int]::TryParse($c,[ref]$portNumber) -and $portNumber -ge 1 -and $portNumber -le 65535 -and -not $seen.ContainsKey($c)){ $seen[$c]=$true; $out.Add($c) } }
-    $out
+    $seen = [Collections.Generic.HashSet[int]]::new()
+    foreach($candidate in ($configured + @($LivePorts) + '5555')){
+        $portNumber = 0
+        if([int]::TryParse($candidate,[ref]$portNumber) -and $portNumber -ge 1 -and
+           $portNumber -le 65535 -and $seen.Add($portNumber)){ [string]$portNumber }
+    }
 }
 # Is the device on $serial actually a BlueStacks instance (vs a foreign emulator squatting the port)?
 # BlueStacks exposes bst.* props + the bst service manager (init.svc.bstsvcmgrtest); a stock AVD has neither.
@@ -577,7 +577,7 @@ function Is-BlueStacks([string]$serial){
     return ($all -match '\[(bst\.|init\.svc\.bst|ro\.bst)')
 }
 $Script:AdbSerial = $null   # the pinned 127.0.0.1:<port> transport for the current boot
-function AdbConnect{ $s = if($Script:AdbSerial){$Script:AdbSerial}else{"127.0.0.1:$((Get-AdbPortCandidates)[0])"}; Adb @('connect',$s) *>$null }
+$Script:AdbPlayer = $null
 # Transport state for $serial from `adb get-state`: 'device' (usable), 'offline' (socket up but handshake
 # not done), or an error line. Returns the LAST non-empty, non-'* daemon *' token so daemon-start noise on
 # the first call doesn't mask the real state. (Parse split out so it is unit-testable without adb.)
@@ -591,6 +591,7 @@ function Get-AdbState([string]$serial){ Parse-AdbState (Adb @('-s',$serial,'get-
 function Repair-AdbTransport([string]$serial){
     Adb @('disconnect',$serial) *>$null
     Start-Sleep -Milliseconds 600
+    Assert-BsrEndpointOwner $Script:AdbPlayer $serial
     (Adb @('connect',$serial) 2>&1 | Out-String)
 }
 # False if adb reported a transient transport/device error (common while a freshly-booted instance
@@ -627,7 +628,8 @@ function AdbTry([string[]]$a,[int]$tries=4){
         }
         if($k + 1 -lt $tries){
             Start-Sleep 3; Adb @('start-server') | Out-Null
-            if($Script:AdbSerial){ Repair-AdbTransport $Script:AdbSerial | Out-Null } else { AdbConnect }
+            if(-not $Script:AdbSerial){throw 'Cannot retry without a verified instance endpoint.'}
+            Repair-AdbTransport $Script:AdbSerial | Out-Null
         }
     }
     throw "ADB did not confirm completion after $tries attempts: $o"
@@ -664,17 +666,9 @@ function Compact-Line([string]$s,[int]$max=120){
     if($x.Length -gt $max){ return ($x.Substring(0,$max-3) + '...') }
     $x
 }
-function Get-HdPlayerCount([string]$name=$Instance){
-    try{
-        return @(Get-CimInstance Win32_Process -Filter "Name='HD-Player.exe'" -EA Stop |
-            Where-Object { Test-HdPlayerInstance $_.CommandLine $name }).Count
-    }catch{
-        return 0
-    }
-}
 function Boot-And-Wait([int]$timeoutSec=300){
     Assert-BlueStacksHostTools
-    $Script:AdbSerial=$null; $Script:BootstrapSuPath=$null
+    $Script:AdbSerial=$null; $Script:AdbPlayer=$null; $Script:BootstrapSuPath=$null
     Initialize-AdbServer   # pin HD-Adb to its private server port BEFORE any connect (version-conflict immunity)
     if(-not (Test-Path -LiteralPath $Player)){ throw "HD-Player.exe not found: $Player" }
     $sw=[Diagnostics.Stopwatch]::StartNew()
@@ -695,7 +689,7 @@ function Boot-And-Wait([int]$timeoutSec=300){
     # instead of letting a plain 'connect' no-op on it; THEN require boot_completed=1 and confirm the device
     # is really our BlueStacks instance. A host-side Player.log [Ready] is an independent 'guest booted'
     # signal, so a slow boot is tolerated while a genuinely dead launch still fails fast.
-    $serial=$null; $primary=@(Get-AdbPortCandidates)[0]
+    $serial=$null
     while(-not $serial){
         $elapsed=$sw.Elapsed.TotalSeconds
         $limit = if($sawLife){ $timeoutSec + 300 } else { $timeoutSec }
@@ -709,18 +703,25 @@ function Boot-And-Wait([int]$timeoutSec=300){
             Say "[~] instance is alive but not adb-ready after $timeoutSec s; extending wait (slow BlueStacks boot)." Yellow
             $extended=$true
         }
-        Start-Sleep 3; Adb @('start-server') *>$null
+        Start-Sleep 3
+        $elapsed=$sw.Elapsed.TotalSeconds
 
         # Liveness is instance-specific (so another running instance can't mask a dead launch) and does NOT
         # trust the WMI command-line read alone (it reads null / != instance on some hosts -> a false zero).
-        $ids = @(Get-BsrInstanceProcesses $Instance $PlayerLog | Select-Object -ExpandProperty Id)
-        $playerCount = $ids.Count
-        $ownedPorts = @(Get-BsrTcpListeners | Where-Object { $ids -contains $_.OwningProcess } | ForEach-Object { [string]$_.LocalPort })
+        $evidence = @{}
+        $players = @(Get-BsrInstanceProcesses $Instance $PlayerLog $evidence)
+        $playerCount = $players.Count
+        $ownedPorts = @()
+        if ($playerCount -eq 1) {
+            $Script:AdbPlayer = $players[0]
+            $ownedPorts = @(Get-BsrOwnedPorts @(Get-BsrTcpListeners) @($Script:AdbPlayer.Id))
+        }
         $ourPortUp = $ownedPorts.Count -gt 0
-        $logAlive    = Test-PlayerLogAlive $Instance
+        $signals = Get-PlayerLogNew
+        $logAlive = Test-PlayerLogAlive $Instance $signals
         $alive = ($playerCount -gt 0 -or $ourPortUp -or $logAlive)
         if($alive){ $sawLife=$true }
-        if(-not $sawReady -and (Test-PlayerLogReady $Instance)){ $sawReady=$true; $sawLife=$true; $readyAt=$elapsed; Say "[+] Player.log: $Instance reached [Ready] (guest booted)" Green }
+        if(-not $sawReady -and (Test-PlayerLogReady $Instance $signals)){ $sawReady=$true; $sawLife=$true; $readyAt=$elapsed; Say "[+] Player.log: $Instance reached [Ready] (guest booted)" Green }
 
         # Relaunch ONLY when nothing says the instance is alive -- a false WMI zero no longer spams launches
         # while the instance is clearly up (its adb port is listening or Player.log is advancing).
@@ -729,7 +730,14 @@ function Boot-And-Wait([int]$timeoutSec=300){
             $lastLaunch = Start-BsrInstanceLaunch
         }
 
-        $cands = @(Get-AdbPortCandidates -LivePorts $ownedPorts | Where-Object { $ownedPorts -contains $_ })
+        $cands = @()
+        if ($ourPortUp) {
+            $cands = @(Get-AdbPortCandidates -LivePorts $ownedPorts | Where-Object { $ownedPorts -contains [int]$_ })
+        } elseif ($playerCount -ne 1) {
+            $lastDiag = "instance ownership unresolved (players=$playerCount, WMI matches=$($evidence.WmiMatch), Player.log=$($evidence.LogStatus)); no connection attempted"
+        } else {
+            $lastDiag = 'no unambiguous listener owned by the selected player'
+        }
         foreach($port in $cands){
             $cand="127.0.0.1:$port"
             $conn=(Adb @('connect',$cand) 2>&1 | Out-String)
@@ -762,13 +770,14 @@ function Boot-And-Wait([int]$timeoutSec=300){
     # on each drop until a plain shell is reliably reachable (3 consecutive hits) before handing it over.
     $stable=0
     for($s=0;$s -lt 30 -and $stable -lt 3;$s++){
-        if((Get-AdbState $serial) -ne 'device'){ Repair-AdbTransport $serial | Out-Null } else { AdbConnect }
+        if((Get-AdbState $serial) -ne 'device'){ Repair-AdbTransport $serial | Out-Null }
         $t=(Adb @('-s',$serial,'exec-out','echo BSR_RDY') 2>&1 | Out-String)
-        if($t -match 'BSR_RDY'){ $stable++ } else { $stable=0; Start-Sleep 3 }
+        if(-not $script:LastAdbExitCode -and $t.Trim() -ceq 'BSR_RDY'){ $stable++ } else { $stable=0; Start-Sleep 3 }
     }
     if($stable -lt 3){ throw "ADB transport for $Instance did not stabilize: $serial" }
-    Say "[+] booted: $serial" Green
     Start-Sleep 4
+    Assert-BsrEndpointOwner $Script:AdbPlayer $serial
+    Say "[+] booted: $serial" Green
     $serial
 }
 
@@ -788,7 +797,7 @@ function Do-Prep {
         throw "Could not prepare $payload [$($_.FullyQualifiedErrorId)]: $($_.Exception.Message)"
     }
     Say '==== PREP (offline) ====' Cyan
-    Kill-BlueStacks
+    Stop-BlueStacksForOfflineEdit
 
     # Fail before patching HD-Player or changing root flags if Windows cannot open
     # this image. Keep the preflight read-only and always release our attachment.
@@ -798,15 +807,18 @@ function Do-Prep {
 
     # 0) one-time pristine safety backup (so Undo can fully restore)
     $bak = "$Vhd.bsrbak"
-    if(-not $NoBackup -and -not (Test-Path -LiteralPath $bak)){
-        try { Say "[*] one-time pristine backup -> $bak ..." ; Copy-BsrBackupOnce $Vhd $bak; Say "[+] backup done." Green }
-        catch { throw "Could not create the safety backup: $($_.Exception.Message)" }
-    } else { Say "[*] pristine backup present (or -NoBackup): $bak" DarkGray }
+    if($NoBackup){ Say '[!] -NoBackup: no recovery copies will be created.' Yellow }
+    else {
+        Copy-BsrBackupOnce $Vhd $bak
+        if ((Get-BsrDiskFormat $bak) -notin 'VHD','VHDX') { throw "Invalid master disk backup: $bak" }
+        Say "[+] Master disk backup present: $bak" Green
+    }
 
     # 1) HD-Player anti-tamper patch (proven, via engine; engine Patch requires -Exe)
     Say '[*] HD-Player anti-tamper patch (engine Patch)...'
     $hdp = Join-Path $Install 'HD-Player.exe'
     $patchArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$Engine,'-Action','Patch','-Exe',$hdp)
+    if($NoBackup){$patchArgs+='-NoBackup'}
     if($SelfCmd){$patchArgs+=@('-SelfPath',$SelfCmd)}
     $patch = Invoke-BsrNative 'powershell.exe' $patchArgs 120
     Say $patch.Output DarkGray
@@ -921,7 +933,7 @@ echo BSR_DATA_OK
     # a lost reply must allow the entire population step to run again safely.
     AdbShellRetry $serial 'rm -f /data/local/tmp/bsr_pop.sh; rm -rf /data/local/tmp/bsrmbin' | Out-Null
     Say '[+] /data/adb/magisk populated. Rebooting so magiskd initializes (env now complete)...' Green
-    AdbShellRetry $serial 'sync' | Out-Null; Start-Sleep 2; Kill-BlueStacks
+    AdbShellRetry $serial 'sync' | Out-Null; Start-Sleep 2; Stop-BlueStacksForOfflineEdit
 
     # second boot: magiskd should now start; bsr_su is still present so we can set the grant policy.
     $serial = Boot-And-Wait
@@ -941,13 +953,13 @@ echo BSR_DATA_OK
     if($pol -notmatch '(?m)^POL_RC=0\s*$'){ throw "Magisk shell grant policy failed: $pol" }
     AdbShellRetry $serial 'rm -f /data/local/tmp/bsr_pol.sh' | Out-Null
     Say '[+] DATA complete (/data/adb/magisk populated, magiskd up, policy set).' Green
-    AdbShellRetry $serial 'sync' | Out-Null; Start-Sleep 2; Kill-BlueStacks
+    AdbShellRetry $serial 'sync' | Out-Null; Start-Sleep 2; Stop-BlueStacksForOfflineEdit
 }
 
 function Do-Clean {
     Ensure-Debugfs
     Say '==== CLEAN (offline: erase bootstrap su, restore stock bindmount) ====' Cyan
-    Kill-BlueStacks
+    Stop-BlueStacksForOfflineEdit
     $tmpDir = Join-Path $script:WorkDir 'sysfiles'; New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $tmpDir 'bindmount.orig'), $BINDMOUNT_ORIG, (New-Object System.Text.UTF8Encoding($false)))
     $ok = With-RootVhdExt4 {
@@ -995,7 +1007,7 @@ function Do-Finalize {
             return $tag
         })
         if($updated -cne $raw){
-            Copy-BsrBackupOnce $bstk "$bstk.bak"
+            if(-not $NoBackup){ Copy-BsrBackupOnce $bstk "$bstk.bak" }
             Write-BsrTextFile $bstk $updated
             Say "[+] shared disks set Readonly: $bstk" Green
         }
@@ -1092,12 +1104,14 @@ function Do-Undo {
                 throw "Full host scrub requires a complete backup: $backup"
             }
         }
+        if ((Get-BsrDiskFormat "$Vhd.bsrbak") -notin 'VHD','VHDX') { throw 'Full host scrub requires a complete backup of the master disk.' }
+        Assert-BsrPlayerBackup (Join-Path $Install 'HD-Player.exe')
     }
     # PER-INSTANCE unroot (multi-instance safe): just drop THIS instance's root flag + /data Magisk
     # state + app. The shared master /system and HD-Player patch are LEFT INTACT so any OTHER rooted
     # instances keep working. Use -Full to also scrub the master + un-patch (unroots ALL instances).
     Say "==== UNDO ($Instance) ====" Cyan
-    Kill-BlueStacks; Start-Sleep 2
+    Stop-BlueStacksForOfflineEdit
     $dataFailure=$null
     try {
         $serial = Boot-And-Wait 240
@@ -1112,7 +1126,7 @@ function Do-Undo {
         AdbShellRetry $serial 'sync' | Out-Null; Start-Sleep 2
         Say "[+] $Instance unrooted (flag + /data Magisk state removed, app uninstalled)." Green
     } catch { $dataFailure=$_.Exception.Message; Say "[!] per-instance cleanup failed: $dataFailure" Red }
-    Kill-BlueStacks
+    Stop-BlueStacksForOfflineEdit
     Set-ConfKeys ([ordered]@{ "bst.instance.$Instance.enable_root_access"='0'; 'bst.feature.rooting'='0' })
 
     if($Full){
@@ -1128,11 +1142,37 @@ function Do-Undo {
         Say $restored.Output DarkGray
         if($restored.ExitCode){ throw 'Could not restore HD-Player.exe from its backup.' }
         if($dataFailure){ throw "Host files restored, but guest data cleanup failed: $dataFailure" }
-        Say '[+] FULL host scrub complete (no instance rooted; HD-Player factory).' Green
+        Say '[+] Restored the selected master and shared player from backup. Other instances were not verified.' Green
     } else {
         if($dataFailure){ throw "Per-instance undo was incomplete: $dataFailure" }
         Say "[+] UNDO complete. Shared master + HD-Player patch left intact so other rooted instances keep working." Green
         Say "    For a full host scrub (no instances rooted, HD-Player un-patched), re-run Undo with -Full." DarkGray
+    }
+}
+
+function Invoke-BsrAuto {
+    $stage='Prep'
+    try {
+        Do-Prep
+        $stage='Data'
+        Do-Data -Prepared
+        $stage='Clean'
+        Do-Clean
+        $stage='Finalize'
+        Do-Finalize
+        $stage='Verify'
+        Do-Verify
+    } catch {
+        # A one-time backup may predate this operation and serve other
+        # instances. Never silently restore it over a newer shared master.
+        $state = switch ($stage) {
+            'Prep' { 'Check the last completed operation. Host changes may be partial.' }
+            'Data' { 'Prep completed. The shared disk may still contain temporary privileged files. Keep affected instances closed pending recovery.' }
+            'Clean' { 'Shared disk cleanup is unconfirmed. Keep affected instances closed pending recovery.' }
+            'Finalize' { 'Disk cleanup completed. Configuration changes are unconfirmed.' }
+            'Verify' { 'Configuration completed. Installation has not been verified.' }
+        }
+        throw [InvalidOperationException]::new("Auto failed during $stage. $state No automatic rollback was performed.`n$($_.Exception.Message)", $_.Exception)
     }
 }
 
@@ -1148,7 +1188,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             'Clean'    { Do-Clean }
             'Finalize' { Do-Finalize }
             'Verify'   { Do-Verify }
-            'Auto'     { Do-Prep; Do-Data -Prepared; Do-Clean; Do-Finalize; Do-Verify }
+            'Auto'     { Invoke-BsrAuto }
             'Undo'     { Do-Undo }
         }
     } catch {

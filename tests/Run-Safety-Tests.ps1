@@ -83,7 +83,7 @@ try {
             $Here=Join-Path $work 'standalone'
             $script:MagiskApk=$null;$script:BsrSu=$null;$script:Debugfs=$null
             function Assert-BlueStacksHostTools {}
-            function Kill-BlueStacks {throw 'fixture reached end of payload preparation'}
+            function Stop-BlueStacksForOfflineEdit {throw 'fixture reached end of payload preparation'}
             Reject {Do-Prep} 'fixture reached end of payload preparation' 'standalone embedded APK, bootstrap su and debugfs all prepare from a complex temp path'
             Check ((Get-BsrFileHash $script:MagiskApk) -ceq 'fac319d2de262fcfff1684e13e1a5c61c486d2a773a7a8ffcfdbfe6f763a7fd4' -and (Get-BsrFileHash $script:BsrSu) -ceq $BSR_SU_SHA -and (Test-Path -LiteralPath $script:Debugfs)) 'prepared payloads retain their expected content'
             function Ensure-BsrSu {Get-Item -LiteralPath (Join-Path $work 'missing-bootstrap') -ErrorAction Stop | Out-Null}
@@ -151,11 +151,82 @@ class BsrNativeFixture {
     Check ($timer.Elapsed.TotalSeconds -lt 5) 'native timeout is bounded'
 
     & {
-        function Get-CimInstance { @() }
-        function Get-Content { '2026-10-01 12:00:00.000 123 1 PLR Rvc64_5 [Ready] I: ready' }
-        function Get-Process { [pscustomobject]@{Id=123;Name='HD-Player';StartTime=[datetime]'2026-10-01 13:00:00'} }
-        $log=Join-Path $work 'Player.log';[IO.File]::WriteAllText($log,'fixture')
+        function Get-CimInstance { $wmiPlayer }
+        $wmiPlayer=[pscustomobject]@{ProcessId=123;CommandLine=$null}
+        $fakeStart=[datetime]'2024-10-01 13:00:00'
+        function Get-Process { [pscustomobject]@{Id=123;Name='HD-Player';StartTime=$fakeStart} }
+        $log=Join-Path $work 'Player.log'
+        $entry='2024-10-01 12:00:00.000 123 1 PLR Rvc64_5 [Ready] I: mentions Rvc64_6'
+        [IO.File]::WriteAllText($log,$entry)
         Check (@(Get-BsrInstanceProcesses 'Rvc64_5' $log).Count -eq 0) 'reused PID from an old Player.log is never treated as the target instance'
+        $fakeStart=[datetime]'2024-10-01 11:59:58'
+        Check (@(Get-BsrInstanceProcesses 'Rvc64_5' $log).Count -eq 1) 'exact log PID can identify a player despite an empty WMI command line'
+        Check (@(Get-BsrInstanceProcesses 'Rvc64_6' $log).Count -eq 0) 'message content cannot identify another clone'
+        $wmiPlayer.CommandLine='HD-Player.exe --instance Rvc64_6'
+        Check (@(Get-BsrInstanceProcesses 'Rvc64_5' $log).Count -eq 0) 'foreign command line vetoes a matching log PID'
+        $wmiPlayer.CommandLine=$null
+        [IO.File]::AppendAllText($log,[Environment]::NewLine+$entry.Replace('Rvc64_5','Rvc64_6'))
+        Check (@(Get-BsrInstanceProcesses 'Rvc64_5' $log).Count -eq 0) 'later header for a peer vetoes that PID'
+        [IO.File]::WriteAllText($log,('x'*(2MB+1))+$entry+[Environment]::NewLine+$entry)
+        Check (@(Get-BsrInstanceProcesses 'Rvc64_5' $log).Count -eq 1) 'large log uses the newest complete record'
+        $script:reads=0
+        function Get-Process {
+            $script:reads++
+            [pscustomobject]@{Id=123;Name='HD-Player';StartTime=$fakeStart.AddMinutes($script:reads-1)}
+        }
+        Check (@(Get-BsrInstanceProcesses 'Rvc64_5' $log).Count -eq 0) 'PID recycled between lookup and return is rejected'
+        Check (-not (Test-HdPlayerInstance 'HD-Player.exe --instance Pie64 --instance Rvc64' 'Pie64')) 'ambiguous command line cannot identify a player'
+    }
+
+    & {
+        $zone=[TimeZoneInfo]::FindSystemTimeZoneById('Eastern Standard Time')
+        $winter=Get-BsrPlayerRecordTime '2026-12-18 08:11:33.138-0400' $zone
+        Check ($winter -eq [datetime]::new(2026,12,18,13,11,33,138,[DateTimeKind]::Utc)) 'issues 39/41: current winter wall time with stale daylight suffix'
+        Check ($winter -eq (Get-BsrPlayerRecordTime '2026-12-18 08:11:33.138-0500' $zone)) 'a valid offset is not adjusted twice'
+        Check ((Get-BsrPlayerRecordTime '2026-07-18 08:11:33.138-0500' $zone).Hour -eq 12) 'stale standard suffix during summer cannot make an old record look newer'
+        foreach($bad in '2026-12-18 08:11:33.138+0900','2026-11-01 01:30:00.000-0400','2026-03-08 02:30:00.000-0500','bad'){
+            Check ($null -eq (Get-BsrPlayerRecordTime $bad $zone)) "unknown, ambiguous or invalid local timestamp rejected: $bad"
+        }
+        $listeners=@([pscustomobject]@{LocalPort=5555;OwningProcess=12},
+                     [pscustomobject]@{LocalPort=5555;OwningProcess=34},
+                     [pscustomobject]@{LocalPort=5678;OwningProcess=12})
+        Check (@(Get-BsrOwnedPorts $listeners @()).Count -eq 0) 'unidentified player has no usable ports'
+        Check ((@(Get-BsrOwnedPorts $listeners @(12)) -join ',') -eq '5678') 'mixed IPv4 and IPv6 owners veto the shared port'
+        [array]::Reverse($listeners)
+        Check ((@(Get-BsrOwnedPorts $listeners @(12)) -join ',') -eq '5678') 'listener enumeration order does not affect ownership'
+        $start=[datetime]'2026-01-01'
+        $expectedPlayer=[pscustomobject]@{Id=12;Name='HD-Player';StartTime=$start}
+        function Get-Process { [pscustomobject]@{Id=12;Name='HD-Player';StartTime=$start} }
+        function Get-BsrTcpListeners { $listeners }
+        Assert-BsrEndpointOwner $expectedPlayer '127.0.0.1:5678'
+        Reject {Assert-BsrEndpointOwner $expectedPlayer '127.0.0.1:5555'} 'ownership' 'a reconnect refuses a foreign listener'
+        $start=$start.AddMinutes(2)
+        Reject {Assert-BsrEndpointOwner $expectedPlayer '127.0.0.1:5678'} 'ownership' 'a reconnect refuses a recycled player PID'
+    }
+
+    & {
+        $Instance='Pie64_8';$Install='C:\selected'
+        $target=[pscustomobject]@{Id=41;Name='HD-Player';StartTime=[datetime]'2025-07-01'}
+        $peer=[pscustomobject]@{Id=42;Name='HD-Player';StartTime=[datetime]'2025-07-02'}
+        $script:openPlayers=@($target,$peer)
+        $script:stoppedIds=@()
+        function Get-BsrInstanceProcesses { $target }
+        function Get-Process($Name) {
+            if ($Name -eq 'HD-Player') { return $script:openPlayers }
+            if ($Name -ne 'BstkSVC') { throw 'unexpected broad process query' }
+            [pscustomobject]@{Id=43;Path='C:\elsewhere\BstkSVC.exe'}
+            [pscustomobject]@{Id=44;Path='C:\selected\BstkSVC.exe'}
+        }
+        function Stop-BsrProcesses($Targets) {
+            foreach ($item in $Targets) { $script:stoppedIds += $item.Id }
+            $script:openPlayers=@()
+        }
+        Reject {Stop-BlueStacksForOfflineEdit} 'unidentified' 'peer player blocks offline edits before shutdown'
+        Check ($script:stoppedIds.Count -eq 0) 'blocked operation leaves target and peer running'
+        $script:openPlayers=@($target)
+        Stop-BlueStacksForOfflineEdit
+        Check (($script:stoppedIds -join ',') -eq '41,44') 'only exact target and selected install service are stopped'
+        Check ((Select-BsrAdbServerPort @{15037='ours';15038='other'} '15037' -RequireFree) -eq '15039') 'a new session leaves other private servers alone even for the same binary'
     }
 
     & {
@@ -252,9 +323,18 @@ class BsrNativeFixture {
     }
 
     & {
+        function Do-Prep { }
+        function Do-Data { throw [ComponentModel.Win32Exception]::new(5) }
+        function Do-Clean { throw 'unexpected write after launch denial' }
+        $failure=$null
+        try {Invoke-BsrAuto} catch {$failure=$_}
+        Check ($failure.Exception.Message -match 'during Data.*shared disk.*No automatic rollback' -and (Get-BsrNativeError $failure) -eq 5) 'post-prep launch denial preserves Win32=5 and reports partial host state'
+    }
+
+    & {
         function Boot-And-Wait {throw 'fixture boot failure'}
         function Assert-BlueStacksHostTools {}
-        function Kill-BlueStacks {}
+        function Stop-BlueStacksForOfflineEdit {}
         function Start-Sleep {}
         function Set-ConfKeys {}
         $Full=$false
@@ -265,22 +345,32 @@ class BsrNativeFixture {
         $Install=Join-Path $work 'full-install';[void][IO.Directory]::CreateDirectory($Install)
         $Vhd=Join-Path $work 'full-root.vhd';$Conf=Join-Path $work 'full.conf'
         $Engine=Join-Path $repo 'tools\bsr_engine.ps1';$SelfCmd=Join-Path $repo 'blueStackRoot.cmd'
-        [IO.File]::WriteAllText($Vhd,'modified disk');[IO.File]::WriteAllText(($Vhd+'.bsrbak'),'original disk')
-        [IO.File]::WriteAllText((Join-Path $Install 'HD-Player.exe'),'modified player')
-        [IO.File]::WriteAllText((Join-Path $Install 'HD-Player.exe.bak'),'original player')
+        [IO.File]::WriteAllText($Vhd,'modified disk');[IO.File]::WriteAllText(($Vhd+'.bsrbak'),'truncated disk')
+        $playerPath=Join-Path $Install 'HD-Player.exe'
+        $originalPlayer=[IO.File]::ReadAllBytes($probe)
+        $changedPlayer=$originalPlayer.Clone();$changedPlayer[-1]=$changedPlayer[-1] -bxor 1
+        [IO.File]::WriteAllBytes($playerPath,$changedPlayer)
+        [IO.File]::WriteAllText("$playerPath.bak",'truncated player')
         [IO.File]::WriteAllText($Conf,'bst.feature.rooting="1"')
         $Full=$true
         function Assert-BlueStacksHostTools {}
         function Boot-And-Wait {'fixture'}
-        function Kill-BlueStacks {}
+        function Stop-BlueStacksForOfflineEdit {}
         function Start-Sleep {}
         function Adb {''}
         function AdbShellRetry([string]$serial,[string]$command){
             if($command -match 'BSR_RM_OK'){return 'BSR_RM_OK'}
             return 'BSR_PACKAGE_CHECK'
         }
+        Reject {Do-Undo} 'complete backup' 'nonempty but truncated master backup aborts full scrub'
+        $backupImage=[byte[]]::new(4096)
+        [Array]::Copy([Text.Encoding]::ASCII.GetBytes('conectix'),0,$backupImage,3584,8)
+        [IO.File]::WriteAllBytes("$Vhd.bsrbak",$backupImage)
+        Reject {Do-Undo} 'size or version' 'invalid player backup aborts before the master is replaced'
+        Check ([IO.File]::ReadAllText($Vhd) -ceq 'modified disk') 'rejected recovery keeps the original host state'
+        [IO.File]::WriteAllBytes("$playerPath.bak",$originalPlayer)
         Do-Undo
-        Check ([IO.File]::ReadAllText($Vhd) -ceq 'original disk' -and [IO.File]::ReadAllText((Join-Path $Install 'HD-Player.exe')) -ceq 'original player') 'full scrub restores both host files through the real engine using isolated fixtures'
+        Check ((Get-BsrFileHash $Vhd) -ceq (Get-BsrBytesHash $backupImage) -and (Get-BsrFileHash $playerPath) -ceq (Get-BsrBytesHash $originalPlayer)) 'full scrub restores both host files through the real engine using isolated fixtures'
         Remove-Item -LiteralPath ($Vhd+'.bsrbak')
         Reject {Do-Undo} 'requires a complete backup' 'full scrub rejects a missing backup before touching guest data'
     }

@@ -7,7 +7,7 @@ $body=$text.Substring($text.IndexOf('#__BSR'+'_DEBUG_PS__'))
 $tokens=$null;$parseErrors=$null
 $ast=[Management.Automation.Language.Parser]::ParseInput($body,[ref]$tokens,[ref]$parseErrors)
 if($parseErrors){throw ($parseErrors.Message -join '; ')}
-foreach($name in @('Redact','Compact','Log-Failure','Set-DiagnosticCheck','Quote-NativeArgument','Adb','State','Probe-RootDisk','Test-CmdLine','Get-ExactPlayers','Get-BsrDiagnosticTargetPort','Get-DiagnosticHash','Test-DiagnosticPlayerLine')){
+foreach($name in @('Redact','Compact','Log-Failure','Set-DiagnosticCheck','Adb','State','Probe-RootDisk','Get-ExactPlayers','Get-BsrDiagnosticTargetPort','Get-DiagnosticHash','Test-DiagnosticPlayerLine')){
   $function=$ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)[0]
   if(-not $function){throw "Missing diagnostic function: $name"}
   . ([scriptblock]::Create($function.Extent.Text))
@@ -55,6 +55,9 @@ try {
   Import-Module Storage -ErrorAction Stop
   Check ((Get-BsrDiagnosticTargetPort $listeners @(20) 5555) -eq 5556) 'stale configured port cannot select a different instance (Storage module loaded)'
   Check (@(Get-BsrDiagnosticTargetPort $listeners @(30) 5555).Count -eq 0) 'no target listener never falls back to another device'
+  Check (@(Get-BsrDiagnosticTargetPort $listeners @(10,20) 5555).Count -eq 0) 'ambiguous process identity refuses either port'
+  $listeners += [pscustomobject]@{Port=5555;PID=20}
+  Check ((Get-BsrDiagnosticTargetPort $listeners @(20) 5555) -eq 5556) 'mixed ownership vetoes preferred port'
   Check (Test-DiagnosticPlayerLine 'PLR Rvc64 [Ready] E: Failed to verify Root.vhd: VERR_ACCESS_DENIED') 'keep original player disk errors'
   Check (-not (Test-DiagnosticPlayerLine 'HCALL Rvc64 [Ready] I: hcallSyncInstalledAppsClbk jsonData=private inventory')) 'exclude unrelated installed-app inventories'
   Check (-not (Test-DiagnosticPlayerLine 'PLR Rvc64 [Ready] I: plrOnCommonCommandHcall name: input data: private text')) 'exclude unrelated input/telemetry payloads'
@@ -64,7 +67,7 @@ try {
     $PlayerLog=Join-Path $work 'Player.log';[IO.File]::WriteAllText($PlayerLog,'fixture')
     $script:launchedPid=$null
     $script:fakeStart=(Get-Date)
-    function Get-Content { '2020-01-01 10:00:00.000-0400 123 456 PLR Rvc64 [Ready] stale' }
+    [IO.File]::WriteAllText($PlayerLog,'2020-01-01 10:00:00.000 123 456 PLR Rvc64 [Ready] stale')
     function Get-Process { [pscustomobject]@{Id=123;Name='HD-Player';StartTime=$script:fakeStart} }
     Check (@(Get-ExactPlayers Rvc64).Count -eq 0) 'stale Player.log PID cannot restart a newer process'
     $script:fakeStart=[datetime]'2019-12-31'
@@ -117,11 +120,51 @@ try {
     $script:CaptureGuestErrors=$true;$script:GuestAdbFailures=0
     [void](Adb @('shell','id'))
     Check ($script:GuestAdbFailures -eq 1) 'failed guest replies are counted independently of initial ADB readiness'
+    $script:UnavailableGuestProbes=0
+    function Invoke-BsrNative {[pscustomobject]@{ExitCode=127;Output='/system/bin/sh: su: not found'}}
+    [void](Adb @('shell','fixture') -OptionalResult 'su: not found')
+    Check ($script:GuestAdbFailures -eq 1 -and $script:UnavailableGuestProbes -eq 1) 'a missing optional command is recorded separately'
+    function Invoke-BsrNative {[pscustomobject]@{ExitCode=1;Output="su: not found`nerror: closed"}}
+    [void](Adb @('shell','fixture') -OptionalResult 'su: not found')
+    Check ($script:GuestAdbFailures -eq 2) 'transport failure overrides optional probe output'
     $script:CaptureGuestErrors=$false
   }
   & {
+    $script:AdbExitCode=0
     function Adb { "device`r`nstderr noise" }
     Check ((State '127.0.0.1:5555') -eq 'device') 'ADB state parser ignores stderr noise'
+  }
+  & {
+    $script:CaptureGuestErrors=$true;$script:GuestAdbFailures=0;$script:UnavailableGuestProbes=0
+    $script:probeCalls=0;$script:reconnectCalls=0;$script:ownerChecks=0
+    function Get-ExactPlayers { [pscustomobject]@{Id=4242;StartTime=[datetime]'2026-12-18'} }
+    function Assert-BsrEndpointOwner { $script:ownerChecks++ }
+    function Start-Sleep { }
+    function Invoke-BsrNative($file,$arguments){
+      if($arguments[0] -in @('connect','disconnect')){$script:reconnectCalls++;return [pscustomobject]@{ExitCode=0;Output='connected'}}
+      $script:probeCalls++
+      if($script:probeCalls -eq 1){return [pscustomobject]@{ExitCode=1;Output="error: protocol fault (couldn't read status): Connection reset by peer"}}
+      [pscustomobject]@{ExitCode=0;Output='Disabled'}
+    }
+    $reply=Adb @('-s','127.0.0.1:5599','shell','getenforce')
+    Check ($reply -ceq 'Disabled' -and $script:AdbExitCode -eq 0 -and $script:GuestAdbFailures -eq 0 -and $script:probeCalls -eq 2 -and $script:reconnectCalls -eq 2 -and $script:ownerChecks -ge 4) 'transient read-only guest failure recovers on the same verified endpoint'
+    $script:probeCalls=0;$script:reconnectCalls=0
+    function Invoke-BsrNative($file,$arguments){
+      if($arguments[0] -in @('connect','disconnect')){$script:reconnectCalls++;return [pscustomobject]@{ExitCode=0;Output='connected'}}
+      $script:probeCalls++;[pscustomobject]@{ExitCode=1;Output='error: closed'}
+    }
+    [void](Adb @('-s','127.0.0.1:5599','shell','getenforce'))
+    Check ($script:probeCalls -eq 3 -and $script:reconnectCalls -eq 4 -and $script:GuestAdbFailures -eq 1 -and $script:AdbExitCode -ne 0) 'persistent transport failures stop after three probes and remain incomplete'
+    $script:probeCalls=0;$script:reconnectCalls=0;$script:ownerChecks=0
+    function Assert-BsrEndpointOwner {if(++$script:ownerChecks -gt 1){throw 'fixture endpoint changed owner'}}
+    $reply=Adb @('-s','127.0.0.1:5599','shell','getenforce')
+    Check ($reply -match 'changed owner' -and $script:probeCalls -eq 1 -and $script:reconnectCalls -eq 0 -and $script:GuestAdbFailures -eq 2) 'ownership loss blocks reconnect and records failed guest evidence'
+    function Assert-BsrEndpointOwner { }
+    $script:probeCalls=0
+    function Invoke-BsrNative { $script:probeCalls++;[pscustomobject]@{ExitCode=1;Output='cat: /proc/cmdline: Permission denied'} }
+    [void](Adb @('-s','127.0.0.1:5599','shell','cat /proc/cmdline') -OptionalResult '^cat: /proc/cmdline: Permission denied$')
+    Check ($script:probeCalls -eq 1 -and $script:UnavailableGuestProbes -eq 1 -and $script:GuestAdbFailures -eq 2) 'optional access denial is not retried or reclassified as a transport error'
+    $script:CaptureGuestErrors=$false
   }
 } catch {$fail++;Write-Host $_;Write-Host $_.ScriptStackTrace}
 finally{

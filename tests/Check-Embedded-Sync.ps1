@@ -20,6 +20,9 @@ foreach($pair in @(@('ENGINE','bsr_engine.ps1'),@('MAGISK','bsr_magisk.ps1'),@('
 $diagnostic=[IO.File]::ReadAllBytes((Join-Path $repo 'debug.cmd'))
 Check ((Norm (Get-BsrEmbeddedText $diagnostic 'HOST')) -ceq (Norm ([IO.File]::ReadAllText((Join-Path $repo 'tools\bsr_host.ps1'))))) 'diagnostic HOST matches its source'
 $debugText=[Text.Encoding]::UTF8.GetString($diagnostic)
+$probe=Get-BsrEmbeddedText $diagnostic 'PROBE'
+Assert-BsrScript $probe 'diagnostic extraction'
+Check ((Norm $probe) -ceq (Norm (Get-BsrProbeSource (Get-BsrEmbeddedText $bytes 'MAGISK')))) 'trusted diagnostic extraction matches the shipped functions'
 Assert-BsrScript ($debugText.Substring($debugText.IndexOf('#__BSR'+'_DEBUG_PS__'))) 'diagnostic'
 # Independent pins catch corruption in every payload, including blocks unchanged by a source rebuild.
 $hashes=[ordered]@{

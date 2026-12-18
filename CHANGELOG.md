@@ -5,6 +5,16 @@ Player — from one file, fully automatically. Releases are grouped by the BlueS
 
 ---
 
+## v23 — Instance ownership and live workflow validation · 2026-12-18
+
+- Fix cases where BlueStacks is running but its ADB connection cannot be found (#39/#41).
+- Improve multiple-instance handling, recovery checks, error messages and troubleshooting logs.
+- Recover from temporary diagnostic connection drops. No antivirus exclusions are added.
+- Test the full install, restart, unroot and recovery workflow on Android 9/13 with BlueStacks 5.22.297.1001. All 792 automated checks pass.
+- Same bundled Magisk, still one file. [Release notes and testing limits](docs/RELEASE_v23.md).
+
+---
+
 ## v22.1 — Double-click diagnostic guidance · 2026-10-07
 
 - Make all troubleshooting instructions and payload errors point to double-clicking `debug.cmd`; the complete report runs automatically with no options.

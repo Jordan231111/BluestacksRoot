@@ -40,6 +40,7 @@ try{
     $debugBytes=[IO.File]::ReadAllBytes((Join-Path $repo 'debug.cmd'))
     $hostFixture=@'
 function Get-RegBlueStacksRecords { [pscustomobject]@{InstallDir=(Join-Path $env:BSR_DEBUG_HOME 'Install');DataDir=(Join-Path $env:BSR_DEBUG_HOME 'Data')} }
+function Enter-BsrOperationLock { [Threading.Mutex]::new($true) }
 function Get-RuntimeInstallRoots { throw 'Fixture discovery must not inspect the real host.' }
 function Get-BsrPlayerDiagnostics { 'Fixture player metadata inspected.' }
 function Start-BsrPlayer { $script:FixtureStarted=$true; 4242 }
@@ -113,6 +114,7 @@ function Adb([string[]]$a) {
     $broken=Set-BsrEmbeddedBlock $rooterBytes 'BSRSU' ([Text.Encoding]::ASCII.GetBytes("not-base64`r`n"))
     [IO.File]::WriteAllBytes($rooter,$broken)
     $result=Run-DefaultBatch $debugFile
+    if($result.Output -notmatch 'ADB readiness : PASS'){Write-Host $result.Output}
     Check ($result.ExitCode -ne 0 -and $result.Output -match 'Rooter payloads : FAIL' -and $result.Output -match 'Disk attach : PASS' -and $result.Output -match 'ADB readiness : PASS' -and $result.Output -match 'DIAGNOSTIC SUMMARY') 'payload failure retains its error and still collects the complete runtime report'
     Check ($result.Output -match 'double-click' -and $result.Output -notmatch '--files-only') 'payload errors direct users to double-click without prescribing command-line options'
 }catch{$fail++;Write-Host "[FAIL] $_";Write-Host $_.ScriptStackTrace}

@@ -16,27 +16,42 @@ if(-not $Diagnostic){$Diagnostic=Join-Path $PSScriptRoot '..\debug.cmd'}
 if(-not $Launcher){$Launcher=Join-Path $PSScriptRoot 'bsr_launcher.ps1'}
 $Cmd=(Resolve-Path -LiteralPath $Cmd).Path
 $Diagnostic=(Resolve-Path -LiteralPath $Diagnostic).Path
+if(Test-SamePath $Cmd $Diagnostic){throw 'The two distribution paths must be distinct.'}
 $bytes=[IO.File]::ReadAllBytes($Cmd)
 $original=$bytes.Length
 $sources=[ordered]@{ENGINE=$Engine;MAGISK=$Magisk;HOST=$HostHelpers;LAUNCHER=$Launcher}
+$blocks=@{}
 foreach($tag in $sources.Keys){
     $source=[IO.File]::ReadAllText((Resolve-Path -LiteralPath $sources[$tag]).Path).TrimEnd("`r","`n")
     Assert-BsrScript $source $sources[$tag]
-    $bytes=Set-BsrEmbeddedBlock $bytes $tag ([Text.Encoding]::UTF8.GetBytes($source+"`r`n"))
-    if((Get-BsrEmbeddedText $bytes $tag).TrimEnd("`r","`n") -cne $source){throw "Embedded $tag differs from its source"}
+    if($tag -eq 'HOST'){$hostText=$source}
+    if($tag -eq 'MAGISK'){$probeText=Get-BsrProbeSource $source}
+    $blocks[$tag]=[Text.Encoding]::UTF8.GetBytes($source+"`r`n")
+}
+$bytes=Set-BsrEmbeddedBlocks $bytes $blocks
+foreach($tag in $blocks.Keys){
+    if((Get-BsrEmbeddedText $bytes $tag) -cne [Text.Encoding]::UTF8.GetString($blocks[$tag])){throw "Embedded $tag differs from its source"}
 }
 # cmd.exe requires CRLF in the batch header; leave all payload bytes alone.
 $headerEnd=(Get-BsrBlockBounds $bytes 'ENGINE').Begin
 $header=[Text.Encoding]::UTF8.GetBytes(([Text.Encoding]::UTF8.GetString($bytes,0,$headerEnd) -replace '\r?\n',"`r`n"))
-$joined=New-Object byte[] ($header.Length+$bytes.Length-$headerEnd)
-[Array]::Copy($header,0,$joined,0,$header.Length)
-[Array]::Copy($bytes,$headerEnd,$joined,$header.Length,$bytes.Length-$headerEnd)
-$bytes=$joined
-$hostText=[IO.File]::ReadAllText($HostHelpers).TrimEnd("`r","`n")
-$debugBytes=Set-BsrEmbeddedBlock ([IO.File]::ReadAllBytes($Diagnostic)) 'HOST' ([Text.Encoding]::UTF8.GetBytes($hostText+"`r`n"))
+if($header.Length -ne $headerEnd){
+    $joined=[byte[]]::new($header.Length+$bytes.Length-$headerEnd)
+    [Array]::Copy($header,0,$joined,0,$header.Length)
+    [Array]::Copy($bytes,$headerEnd,$joined,$header.Length,$bytes.Length-$headerEnd)
+    $bytes=$joined
+}
+$debugBytes=Set-BsrEmbeddedBlocks ([IO.File]::ReadAllBytes($Diagnostic)) @{
+    HOST=$blocks.HOST
+    PROBE=[Text.Encoding]::UTF8.GetBytes($probeText+"`r`n")
+}
 $debugText=[Text.Encoding]::UTF8.GetString($debugBytes) -replace '\r?\n',"`r`n"
 $debugBytes=[Text.Encoding]::UTF8.GetBytes($debugText)
+$body=$debugText.IndexOf('#__BSR'+'_DEBUG_PS__',[StringComparison]::Ordinal)
+if($body -lt 0){throw 'Missing diagnostic script marker.'}
+Assert-BsrScript $debugText.Substring($body) $Diagnostic
+Assert-BsrScript (Get-BsrEmbeddedText $debugBytes 'PROBE') 'PROBE'
 if(((Get-BsrEmbeddedText $debugBytes 'HOST') -replace "`r`n","`n").TrimEnd("`n") -cne ($hostText -replace "`r`n","`n")){throw 'Diagnostic HOST differs from its source'}
 Write-BsrBuild $Cmd $bytes
 Write-BsrBuild $Diagnostic $debugBytes
-Write-Host "Re-embedded: $original -> $($bytes.Length) bytes; all four scripts and diagnostic HOST match their sources." -ForegroundColor Green
+Write-Host "Re-embedded $original -> $($bytes.Length) bytes. Validated four scripts and the diagnostic helpers." -ForegroundColor Green

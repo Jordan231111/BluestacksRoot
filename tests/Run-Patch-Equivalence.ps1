@@ -42,15 +42,12 @@ if (-not $Engine) { $Engine = Join-Path $repo 'tools\bsr_engine.ps1' }
 if (-not (Test-Path -LiteralPath $Engine)) { throw "engine not found: $Engine" }
 $Engine = (Resolve-Path -LiteralPath $Engine).Path
 if (-not $RealExe) {
-    # Exercise the same marker-validated discovery as the shipped launcher. A made-up base is sufficient:
-    # Resolve discovers the install/data roots before it derives any instance-specific paths.
-    $probe = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Engine `
-        -Action Resolve -Base '__bsr_patch_test_probe__' 2>&1 | Out-String)
-    $install = @($probe -split "`r?`n" |
-        Where-Object { $_ -match '^BSR_INSTALL=(.+)$' } |
-        ForEach-Object { ([regex]::Match($_, '^BSR_INSTALL=(.+)$')).Groups[1].Value } |
-        Select-Object -Last 1)[0]
-    if ($install) { $RealExe = Join-Path $install 'HD-Player.exe' }
+    # Discovery is independent of any particular instance or guest version.
+    . (Join-Path $repo 'tools\bsr_host.ps1')
+    try {
+        $layout = Resolve-BsrLayout
+        $RealExe = Join-Path $layout.Install 'HD-Player.exe'
+    } catch { Write-Host (Redact-UserPath "Optional host discovery: $($_.Exception.Message)") }
 }
 
 . (Join-Path $PSScriptRoot 'Test-Support.ps1')

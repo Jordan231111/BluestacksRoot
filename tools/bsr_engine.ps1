@@ -106,39 +106,6 @@ if ($SelfPath) {
     . (Join-Path $PSScriptRoot 'bsr_host.ps1')
 }
 
-# BlueStacks layout discovery. Filesystem locations are never guessed from ProgramFiles/ProgramData or
-# product folder names. Product + uninstall registry records remain paired, and every selected location
-# is validated by BlueStacks-owned marker files before use. A running process/service, App Paths entry,
-# or PATH entry can rescue a missing/stale InstallDir.
-function Resolve-InstallRoot([string]$preferred, [string]$custom, [string]$dataRoot) {
-    $customInstall = Get-InstallRootFromPath $custom
-    if ($customInstall) { return $customInstall }
-
-    $records = @(Get-RegBlueStacksRecords)
-    foreach ($record in $records) {
-        $recordData = Get-RecordDataRoot $record
-        $recordInstall = Get-InstallRootFromPath $record.InstallDir
-        if ($recordInstall -and $recordData -and (Test-SamePath $recordData $dataRoot)) { return $recordInstall }
-    }
-
-    $preferredInstall = Get-InstallRootFromPath $preferred
-    if ($preferredInstall) { return $preferredInstall }
-
-    $valid = New-Object System.Collections.Generic.List[string]
-    foreach ($root in @(Get-RuntimeInstallRoots)) {
-        if ($root -and -not ($valid -contains $root)) { [void]$valid.Add($root) }
-    }
-    foreach ($record in $records) {
-        $root = Get-InstallRootFromPath $record.InstallDir
-        if ($root -and -not ($valid -contains $root)) { [void]$valid.Add($root) }
-    }
-    if ($valid.Count -eq 1) { return $valid[0] }
-    if ($valid.Count -gt 1) {
-        throw "Multiple BlueStacks installations were found and none matches the selected data folder. Use option 8 and select the intended install folder."
-    }
-    throw "BlueStacks install folder was not found. Registry, uninstall records, running processes, services, App Paths, and PATH contained no folder with both HD-Player.exe and HD-Adb.exe. Use option 8 to select it."
-}
-
 # Expected SHA-256 of the decrypted su ELF (derivation Â§1).  Used as an integrity gate.
 $Script:SuSha256 = '185106357CFC0D1DB4B8EFB033DE863F437850437E0EF6B62630C05F291B4902'
 
@@ -159,9 +126,7 @@ function Get-EmbeddedSu([string]$selfPath) {
     if ($i -lt 0 -or $j -lt 0 -or $j -le $i) { throw "su payload markers not found in '$selfPath'." }
     $i += $beg.Length
     $b64 = $text.Substring($i, $j - $i)
-    # strip all whitespace (line wraps, CR/LF, the marker's own EOL)
-    $b64 = ($b64 -replace '\s', '')
-    if ($b64.Length -lt 64) { throw "su payload is empty -- run tools/embed-su.ps1 to populate it." }
+    if ($b64.Length -lt 64) { throw 'Embedded su payload is empty.' }
     $gz = [Convert]::FromBase64String($b64)
     $bytes = Expand-BsrGzip $gz
     # integrity gate
@@ -262,6 +227,7 @@ function Invoke-Patch {
 
     if ($Restore) {
         if (-not (Test-Path -LiteralPath $bak)) { Say "[!] No backup to restore: $bak" Red; return 1 }
+        Assert-BsrPlayerBackup $Exe
         if ($DryRun) { Say "[+] Dry run -- would restore $Exe from $bak. No file written." Yellow; return 0 }
         Copy-BsrFileAtomically $bak $Exe -Replace
         Say "[+] Restored $Exe from $bak" Green
@@ -384,7 +350,7 @@ function Invoke-Patch {
 
     if (-not $NoBackup) {
         if (-not (Test-Path -LiteralPath $bak)) { Copy-BsrBackupOnce $Exe $bak; Say "[*] Backup created: $bak" }
-        else { Say "[*] Backup already exists, skipping copy." }
+        else { Assert-BsrPlayerBackup $Exe; Say "[*] Backup already exists, skipping copy." }
     }
     foreach ($t in $toApply) {
         Say ("[*] Patching at 0x{0:X}: {1:X2} {2:X2} -> 90 90" -f ($t + 2), $b[$t + 2], $b[$t + 3]) Cyan
@@ -520,24 +486,8 @@ function Invoke-VhdSu([bool]$remove) {
     $suBytes = $null
     if (-not $remove) { $suBytes = Get-EmbeddedSu $SelfPath; Say "[*] Embedded su OK ($($suBytes.Length) bytes, sha256 verified)." Green }
 
-    # optional safety backup of the whole Root.vhd (once)
     if (-not $remove -and -not $NoBackup) {
-        $vbak = "$Vhd.bsrbak"
-        if (-not (Test-Path -LiteralPath $vbak)) {
-            try {
-                $sz = (Get-Item -LiteralPath $Vhd).Length
-                $drive = (Get-Item -LiteralPath $Vhd).PSDrive
-                $free = (Get-PSDrive -Name $drive.Name).Free
-                if ($free -gt ($sz * 1.1)) {
-                    Say "[*] Backing up Root.vhd -> $vbak (one-time safety copy, $([math]::Round($sz/1GB,2)) GB)..."
-                    Copy-BsrBackupOnce $Vhd $vbak
-                    Say "[*] Backup done." Green
-                }
-                else { Say "[~] Not enough free space for a Root.vhd backup -- proceeding without one (NoRoot copy is your fallback)." Yellow }
-            }
-            catch { Say "[~] Could not create Root.vhd backup: $($_.Exception.Message)" Yellow }
-        }
-        else { Say "[*] Root.vhd backup already exists: $vbak" }
+        Copy-BsrBackupOnce $Vhd "$Vhd.bsrbak"
     }
 
     $attached = $false
@@ -545,17 +495,7 @@ function Invoke-VhdSu([bool]$remove) {
         Say "[*] Attaching $Vhd (read/write)..."
         $mounted = Mount-BsrDisk $Vhd
         $attached = $true
-        $dn = $null
-        for ($try = 0; $try -lt 20; $try++) {
-            $di = Get-DiskImage -ImagePath $Vhd -StorageType $mounted.StorageType -ErrorAction SilentlyContinue
-            if ($di -and $di.Number -ne $null) { $dn = $di.Number; break }
-            Start-Sleep -Milliseconds 250
-        }
-        if ($null -eq $dn) {
-            $disk = Get-DiskImage -ImagePath $Vhd -StorageType $mounted.StorageType | Get-Disk -ErrorAction SilentlyContinue
-            if ($disk) { $dn = $disk.Number }
-        }
-        if ($null -eq $dn) { throw "Could not determine the disk number of the attached VHD." }
+        $dn = Get-BsrMountedDiskNumber $mounted
         $physical = "\\.\PhysicalDrive$dn"
         Say "[*] Attached as disk $dn ($physical)."
 
@@ -574,6 +514,7 @@ function Invoke-VhdSu([bool]$remove) {
         }
 
         Say "[*] Writing the modified ext4 region back into the VHD ..."
+        Assert-BsrDiskTarget $mounted $dn $tgt
         Copy-FileToDevice $img $tgt.Device $tgt.Start $tgt.Length
         Remove-Item -LiteralPath $img -Force -ErrorAction SilentlyContinue
         if ($remove) { Say "[+] Unrooted successfully! (su removed from Root.vhd)" Green }
@@ -592,6 +533,7 @@ function Invoke-VhdSu([bool]$remove) {
 #  .bstk disk mode  --  faithful global regex_replace (derivation Â§4)
 # ===========================================================================
 function Backup-Once([string]$path) {
+    if ($NoBackup) { return }
     $bak = "$path.bak"
     if (-not (Test-Path -LiteralPath $bak)) {
         try { attrib -R $path 2>$null | Out-Null } catch { }
@@ -628,15 +570,6 @@ function Invoke-Bstk([bool]$toReadonly) {
 #   "prop not found in iprop dir" / "FATAL: configuration init failed"
 # if it sees an unknown key.  Adding one (e.g. bst.instance.<x>.enable_adb_access,
 # which is not a valid key on this build) bricks startup.
-function Set-ConfKey([System.Collections.Generic.List[string]]$lines, [string]$key, [string]$val) {
-    $re = '^\s*' + [regex]::Escape($key) + '\s*='
-    $done = $false
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match $re) { $lines[$i] = "$key=`"$val`""; $done = $true }
-    }
-    return $done
-}
-
 function Invoke-Conf([bool]$enable) {
     if (-not $Conf) { throw "ConfRoot/ConfUnroot requires -Conf <bluestacks.conf>." }
     if (-not $Instance) { throw "ConfRoot/ConfUnroot requires -Instance <name>." }
@@ -666,9 +599,7 @@ function Invoke-VhdSelfTest {
     try {
         $mounted = Mount-BsrDisk $Vhd
         $attached = $true
-        $dn = $null
-        for ($t = 0; $t -lt 20; $t++) { $di = Get-DiskImage -ImagePath $Vhd -StorageType $mounted.StorageType -EA SilentlyContinue; if ($di -and $di.Number -ne $null) { $dn = $di.Number; break }; Start-Sleep -Milliseconds 250 }
-        if ($null -eq $dn) { throw "no disk number" }
+        $dn = Get-BsrMountedDiskNumber $mounted
         $physical = "\\.\PhysicalDrive$dn"
         $tgt = Get-Ext4Target $dn $physical
         if ($null -eq $tgt) { Say "[!] ext4 region not detected." Red; return 1 }
@@ -676,6 +607,7 @@ function Invoke-VhdSelfTest {
         $img1 = New-TempFile 'st1' '.img'; $img2 = New-TempFile 'st2' '.img'
         Copy-DeviceToFile $tgt.Device $tgt.Start $tgt.Length $img1
         $h1 = Get-BsrFileHash $img1
+        Assert-BsrDiskTarget $mounted $dn $tgt
         Copy-FileToDevice $img1 $tgt.Device $tgt.Start $tgt.Length
         Copy-DeviceToFile $tgt.Device $tgt.Start $tgt.Length $img2
         $h2 = Get-BsrFileHash $img2
@@ -693,88 +625,48 @@ function Invoke-VhdSelfTest {
 # ===========================================================================
 # Normalize to the folder that actually owns bluestacks.conf. Inputs may point at the conf itself,
 # the data root, Engine\, an instance below Engine\, or the install folder selected through option 8.
-function Get-BaseDir([string]$dataDir, [string]$userDef, [string]$custom = $CustomPath,
-                     [string]$preferredInstall = $InstallDir) {
-    $customData = Get-DataRootFromPath $custom
-    if ($customData) { return $customData }
-    $customInstall = Get-InstallRootFromPath $custom
-    if ($custom -and -not $customInstall) {
-        throw "The saved custom folder is neither a BlueStacks install folder (HD-Player.exe + HD-Adb.exe) nor a data folder (bluestacks.conf). Use option 8 to replace it."
-    }
-
-    $records = @(Get-RegBlueStacksRecords)
-    $wantedInstall = if ($customInstall) { $customInstall } else { Get-InstallRootFromPath $preferredInstall }
-    if ($wantedInstall) {
-        foreach ($record in $records) {
-            $recordInstall = Get-InstallRootFromPath $record.InstallDir
-            if ($recordInstall -and (Test-SamePath $recordInstall $wantedInstall)) {
-                $recordData = Get-RecordDataRoot $record
-                if ($recordData) { return $recordData }
-            }
-        }
-    }
-
-    foreach ($candidate in @($dataDir, $userDef)) {
-        $root = Get-DataRootFromPath $candidate
-        if ($root) { return $root }
-    }
-    foreach ($record in $records) {
-        $root = Get-RecordDataRoot $record
-        if ($root) { return $root }
-    }
-    throw "BlueStacks data folder was not found. Registry records contained no valid bluestacks.conf. Use option 8 to select the data folder or its bluestacks.conf."
-}
-
 function Invoke-Resolve {
     if (-not $Base) { throw "Resolve requires -Base (or BSR_BASE)." }
-    $DataDir = Get-BaseDir $DataDir $UserDef $CustomPath $InstallDir
-    $resolvedInstall = Resolve-InstallRoot $InstallDir $CustomPath $DataDir
+    $layout = Resolve-BsrLayout -CustomPath $CustomPath -DataDir $DataDir -UserDef $UserDef -InstallDir $InstallDir
+    $DataDir = $layout.Data
+    $resolvedInstall = $layout.Install
     $requestedInstance = $Instance
     $instance = $null
     $rx = '^' + [regex]::Escape($Base) + '(_\d+)?$'
 
-    # 1) candidates from MimMetaData.json
-    $cands = @()
-    $mim = Join-Path $DataDir 'Engine\UserData\MimMetaData.json'
-    if (-not (Test-Path -LiteralPath $mim)) { $mim = Join-Path $DataDir 'UserData\MimMetaData.json' }
-    if (Test-Path -LiteralPath $mim) {
-        try {
-            $m = Select-String -LiteralPath $mim -Pattern '"InstanceName"\s*:\s*"([^"]+)"' -AllMatches
-            $cands = @($m.Matches | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -match $rx } | Sort-Object -Unique)
-        }
-        catch { }
-    }
-    # 2) the most-recently-launched instance from Player.log (matches the per-instance UX)
-    $log = Join-Path $DataDir 'Logs\Player.log'
-    if (Test-Path -LiteralPath $log) {
-        try {
-            $tail = Get-Content -LiteralPath $log -Tail 6000 -ErrorAction SilentlyContinue
-            $hit = $tail | Select-String -Pattern ('(?<![A-Za-z0-9_])' + [regex]::Escape($Base) + '(_\d+)?(?![A-Za-z0-9_])') -AllMatches |
-                ForEach-Object { $_.Matches } | ForEach-Object { $_.Value } |
-                Where-Object { $_ -match $rx } | Select-Object -Last 1
-            if ($hit) { $instance = $hit }
-        }
-        catch { }
-    }
-    # Prefer an instance whose .bstk actually EXISTS on disk -- Player.log may name a
-    # since-deleted clone (e.g. Rvc64_2).  Order: log-most-recent, newest MimMetaData
-    # candidates, then the bare base.  Fall back to the log/candidate name if none exist
-    # (so the orchestrator can print a helpful "launch it once" message).
-    $pref = New-Object System.Collections.Generic.List[string]
-    if ($instance) { [void]$pref.Add($instance) }
-    for ($k = $cands.Count - 1; $k -ge 0; $k--) { if ($cands[$k]) { [void]$pref.Add($cands[$k]) } }
-    [void]$pref.Add($Base)
-    $chosen = $null
-    foreach ($cand in $pref) {
-        if (-not $cand) { continue }
-        if (Test-Path -LiteralPath (Join-Path $DataDir "Engine\$cand\$cand.bstk")) { $chosen = $cand; break }
-    }
-    if (-not $chosen) { $chosen = if ($instance) { $instance } elseif ($cands.Count -ge 1) { $cands[-1] } else { $Base } }
+    if ($Base -cnotmatch '^[A-Za-z0-9]+$') { throw 'Invalid BlueStacks base identifier.' }
     if ($requestedInstance) {
         if ($requestedInstance -notmatch $rx) { throw "Instance '$requestedInstance' does not belong to '$Base'." }
-        $chosen = $requestedInstance
+        $instance = $requestedInstance
+    } else {
+        # Only a tagged Player.log header can establish recency. A message
+        # body may mention the master or a peer, even on a different line.
+        $log = Join-Path $DataDir 'Logs\Player.log'
+        try {
+            $tail = Read-BsrPlayerLogTail $log
+            $record = Get-BsrPlayerRecord $tail $Base -IncludeClones -LaunchOnly
+            if (-not $record.Success) { $record = Get-BsrPlayerRecord $tail $Base -IncludeClones }
+            if ($record.Success) { $instance = $record.Groups['instance'].Value }
+        } catch { }
+        if (-not $instance -or -not [IO.File]::Exists((Join-Path $DataDir "Engine\$instance\$instance.bstk"))) {
+            # A deleted clone can still be in either source. Preserve the
+            # historical metadata preference and fall back to the base.
+            $instance = $Base
+            foreach ($relative in 'Engine\UserData\MimMetaData.json','UserData\MimMetaData.json') {
+                $mim = Join-Path $DataDir $relative
+                if (-not [IO.File]::Exists($mim)) { continue }
+                $candidates = [regex]::Matches([IO.File]::ReadAllText($mim), '"InstanceName"\s*:\s*"([^"]+)"') |
+                    ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -match $rx } | Sort-Object -Descending -Unique
+                foreach ($candidate in $candidates) {
+                    if ([IO.File]::Exists((Join-Path $DataDir "Engine\$candidate\$candidate.bstk"))) {
+                        $instance = $candidate
+                        break
+                    }
+                }
+                break
+            }
+        }
     }
-    $instance = $chosen
 
     # master = instance with a trailing _<n> stripped (clones share the master's Root.vhd)
     $master = if ($instance -match '^(.+)_\d+$') { $Matches[1] } else { $instance }
@@ -782,41 +674,9 @@ function Invoke-Resolve {
     $bstk = Join-Path $DataDir "Engine\$instance\$instance.bstk"
     $conf = Join-Path $DataDir 'bluestacks.conf'
 
-    # Root.vhd: prefer the location declared in the .bstk; else master folder; else instance folder
-    $vhd = $null
-    if (Test-Path -LiteralPath $bstk) {
-        try {
-            $bt = [System.IO.File]::ReadAllText($bstk)
-            $mm = [regex]::Match($bt, 'location="([^"]*[Rr]oot\.vhd)"')
-            if ($mm.Success) {
-                $loc = $mm.Groups[1].Value
-                if ([System.IO.Path]::IsPathRooted($loc)) { $cand = $loc }
-                else { $cand = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $bstk) $loc)) }
-                if (Test-Path -LiteralPath $cand) { $vhd = $cand }
-            }
-        }
-        catch { }
-    }
-    if (-not $vhd) {
-        $cm = Join-Path $DataDir "Engine\$master\Root.vhd"
-        $ci = Join-Path $DataDir "Engine\$instance\Root.vhd"
-        if (Test-Path -LiteralPath $cm) { $vhd = $cm }
-        elseif (Test-Path -LiteralPath $ci) { $vhd = $ci }
-        else { $vhd = $cm }   # report the most-likely path even if missing
-    }
-
-    # instance adb port (for the online/adb root path); default 5555
-    $adbPort = '5555'
-    if (Test-Path -LiteralPath $conf) {
-        try {
-            $ct = [System.IO.File]::ReadAllText($conf)
-            $esc = [regex]::Escape($instance)
-            $pm = [regex]::Match($ct, '(?im)^\s*bst\.instance\.' + $esc + '\.status\.adb_port\s*=\s*"?(\d+)"?')
-            if (-not $pm.Success) { $pm = [regex]::Match($ct, '(?im)^\s*bst\.instance\.' + $esc + '\.adb_port\s*=\s*"?(\d+)"?') }
-            if ($pm.Success) { $adbPort = $pm.Groups[1].Value }
-        }
-        catch { }
-    }
+    $vhd = Get-BsrRootImage $DataDir $instance
+    $ports = Get-BsrConfiguredPorts ([IO.File]::ReadAllText($conf)) $instance
+    $adbPort = if ($ports.Status) { $ports.Status } elseif ($ports.Assigned) { $ports.Assigned } else { '5555' }
 
     Write-Output "BSR_DATADIR=$DataDir"
     Write-Output "BSR_INSTALL=$resolvedInstall"
@@ -877,15 +737,14 @@ function Connect-WaitBoot([int]$timeoutSec) {
     $env:ANDROID_ADB_SERVER_PORT = Resolve-AdbServerPort
     AdbRaw @('start-server') | Out-Null
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $connected = $false
+    $log = if ($Conf) { Join-Path (Split-Path -Parent $Conf) 'Logs\Player.log' } else { $null }
     while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
-        $c = AdbRaw @('connect', $Script:Serial)
-        if ($c -match '(?i)connected to') { $connected = $true }
-        # A different online device is never evidence that the requested instance booted.
-        $log = if ($Conf) { Join-Path (Split-Path -Parent $Conf) 'Logs\Player.log' } else { $null }
         $ids = @(Get-BsrInstanceProcesses $Instance $log | Select-Object -ExpandProperty Id)
-        $owned = @(Get-BsrTcpListeners | Where-Object { $_.LocalPort -eq [int]$port -and $ids -contains $_.OwningProcess })
-        $connected = $connected -and $owned.Count -gt 0
+        $connected = $false
+        if ($ids.Count -eq 1 -and @(Get-BsrOwnedPorts @(Get-BsrTcpListeners) $ids) -contains [int]$port) {
+            $reply = AdbRaw @('connect', $Script:Serial)
+            $connected = $reply -match '^(?:already )?connected to'
+        }
         if ($connected) {
             $b = (AdbShell 'getprop sys.boot_completed').Trim()
             if ($b -eq '1') {
@@ -899,20 +758,12 @@ function Connect-WaitBoot([int]$timeoutSec) {
     return $false
 }
 
-function Get-HdPlayerInstanceCount([string]$name) {
-    try {
-        return @(Get-CimInstance Win32_Process -Filter "Name='HD-Player.exe'" -ErrorAction Stop |
-            Where-Object { Test-HdPlayerInstance $_.CommandLine $name }).Count
-    } catch {
-        return 0
-    }
-}
-
 function Launch-Instance {
     if ($NoLaunch) { Say "[*] -NoLaunch: assuming the instance is already running." ; return }
     if (-not $Player -or -not (Test-Path -LiteralPath $Player)) { Say "[~] HD-Player.exe not provided; not launching (will try to connect anyway)." Yellow; return }
     if (-not $Instance) { throw "AdbRoot requires -Instance to launch." }
-    $running = Get-HdPlayerInstanceCount $Instance
+    $log = if ($Conf) { Join-Path (Split-Path -Parent $Conf) 'Logs\Player.log' } else { $null }
+    $running = @(Get-BsrInstanceProcesses $Instance $log).Count
     if ($running -gt 0) { Say "[*] HD-Player for '$Instance' already running; not launching a second copy." ; return }
     Say "[*] Booting instance '$Instance' ..."
     Start-BsrPlayer $Player $Instance | Out-Null
@@ -1057,7 +908,7 @@ try {
         'ConfRoot' { exit (Invoke-Conf $true) }
         'ConfUnroot' { exit (Invoke-Conf $false) }
         'Resolve' { Invoke-Resolve; exit 0 }
-        'BaseDir' { Write-Output (Get-BaseDir $DataDir $UserDef $CustomPath $InstallDir); exit 0 }
+        'BaseDir' { Resolve-BsrLayout -CustomPath $CustomPath -DataDir $DataDir -UserDef $UserDef -InstallDir $InstallDir -DataOnly; exit 0 }
         'VhdSelfTest' { exit (Invoke-VhdSelfTest) }
     }
 } catch {

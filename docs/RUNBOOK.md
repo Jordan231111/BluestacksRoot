@@ -1,4 +1,9 @@
-# RUNBOOK — Make Magisk the sole root on BlueStacks 5 (Android 9 / 11 / 13), no traces
+# Historical BlueStacks 5 runbook for Android 9, 11 and 13
+
+> Results below describe earlier builds. Check [current validation limits](OUTSTANDING_VALIDATION.md)
+> before using this material. The manager can open and show an app version while Magisk itself is
+> absent. Shared disk edits now require peers to be closed. If an operation stops after Prep,
+> assume the shared state is incomplete until independently checked.
 
 This is the full, do‑it‑yourself runthrough. It takes a clean (or messy) BlueStacks instance to the
 **proven end state**: Kitsune Mask v31 is the only working root (`su → magisk`, `uid=0`), the app
@@ -125,9 +130,11 @@ from the app's Superuser tab as usual; `adb shell` is already allowed by the pol
 - **Unroot one instance (option 6 / `-Action Undo`):** uninstalls the Magisk app, removes that
   instance's `/data/adb` + root flag, sets `enable_root_access=0`. The **shared master and HD‑Player
   patch are left intact** so any *other* rooted instances keep working (multi‑instance safe).
-- **Full factory scrub (all instances):** `tools\bsr_magisk.ps1 -Action Undo -Instance Rvc64 -Full` —
-  additionally restores `Root.vhd` from the pristine `Root.vhd.bsrbak` and un‑patches `HD-Player.exe`.
-  Result: stock BlueStacks, no instance rooted.
+- **Restore the selected master and shared player:** `tools\bsr_magisk.ps1 -Action Undo -Instance Rvc64 -Full` —
+  additionally restores that master's `Root.vhd` from `Root.vhd.bsrbak` and un-patches `HD-Player.exe`.
+  The player is shared across Android versions, but this operation restores only the selected master.
+  Other modified masters may no longer boot with the restored player. Use per-instance undo when
+  preserving rooted peers; this command alone does not certify a multi-version installation as stock.
 - **Manual rollback:** close BlueStacks, then `copy /Y Root.vhd.bsrbak Root.vhd`, restore
   `HD-Player.exe.bak` over `HD-Player.exe`, set the conf flag to `0`. `Root.vhd.magiskgood` restores the
   Magisk‑good state without re‑running the pipeline.
