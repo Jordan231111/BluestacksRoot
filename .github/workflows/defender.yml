@@ -40,7 +40,7 @@ jobs:
         run: ./tests/Run-Defender-CI.ps1 -HostedRunner
       - name: Retain Defender evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: defender-${{ matrix.os }}
           path: defender-evidence/
