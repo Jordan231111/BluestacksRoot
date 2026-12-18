@@ -4,7 +4,7 @@ $repo=Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'tools\bsr_host.ps1')
 . (Join-Path $repo 'tools\bsr_defender.ps1')
 . (Join-Path $PSScriptRoot 'Test-Support.ps1')
-$work=Join-Path $env:TEMP ('bsr_defender_test_'+[guid]::NewGuid().ToString('N'))
+$work=[IO.Path]::GetFullPath((Join-Path $env:TEMP ('bsr_defender_test_'+[guid]::NewGuid().ToString('N'))))
 [void][IO.Directory]::CreateDirectory($work)
 $pass=0;$fail=0
 function Check($condition,$message){if($condition){$script:pass++;Write-Host "[PASS] $message"}else{$script:fail++;Write-Host "[FAIL] $message"}}

@@ -35,6 +35,7 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -File tests/Run-Defender-Tests.ps1
       - name: Defender integration
+        if: ${{ !cancelled() }}
         shell: powershell
         run: ./tests/Run-Defender-CI.ps1 -HostedRunner
       - name: Retain Defender evidence
