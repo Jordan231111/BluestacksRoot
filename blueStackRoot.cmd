@@ -44206,7 +44206,10 @@ if ($MyInvocation.InvocationName -ne '.') {
             } catch { $menuExitCode=1; Say "[!] $($_.Exception.Message)" Red }
             [void](Read-Host 'Press Enter to return to the menu')
         }
-    } catch { $menuExitCode=1; Say "[!] $($_.Exception.Message)" Red }
+    } catch {
+        $menuExitCode=1; Say "[!] $($_.Exception.Message)" Red
+        if(-not [Console]::IsInputRedirected){[void](Read-Host 'Press Enter to close')}
+    }
     finally {
         if ($scriptsDir) {
             $resolved=[IO.Path]::GetFullPath($scriptsDir)

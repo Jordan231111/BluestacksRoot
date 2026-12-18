@@ -84,6 +84,10 @@ all the others keep working, untouched.
 
 ## 🛡️ Is this safe? Will my antivirus flag it?
 
+When Defender is active, the script automatically verifies exclusions for itself, its private work
+folder, and the BlueStacks files it uses. Existing exclusions are reused, and added exclusions stay
+in place for future runs. [Details and CI testing](docs/DEFENDER_COMPATIBILITY.md).
+
 **Short answer: yes, it's safe — and yes, your antivirus or SmartScreen might warn you anyway.** That's a
 *false positive* common to **every** rooting/emulator tool: the file is an unsigned `.cmd` that modifies
 BlueStacks and carries binaries inside it. Heuristic scanners flag that pattern. Here's why you can trust it:

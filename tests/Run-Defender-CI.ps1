@@ -142,6 +142,42 @@ try{
     [void][IO.Directory]::CreateDirectory($rooterDirectory)
     $rooter=Join-Path $rooterDirectory 'blueStackRoot.cmd'
     Copy-Item -LiteralPath (Join-Path $repo 'blueStackRoot.cmd') -Destination $rooter
+    # Extract the actual shipped components into the protected runtime and run
+    # the native tool on the x64 platforms supported by the emulator.
+    . (Join-Path $repo 'tools\bsr_build.ps1')
+    $payloadSession=New-BsrRuntimeSession $runtime 'session'
+    try{
+        $payloads=& {
+            $SelfCmd=$rooter;$Here=$payloadSession
+            $script:WorkDir=$payloadSession
+            $script:MagiskApk=$null;$script:BsrSu=$null;$script:Debugfs=$null
+            $script:SelfCmdTextCache=@{};$script:SelfReadCount=0
+            function Say($message,$color){Write-Host $message}
+            $source=Get-BsrProbeSource (Get-BsrEmbeddedText ([IO.File]::ReadAllBytes($rooter)) 'MAGISK')
+            . ([scriptblock]::Create($source))
+            Ensure-MagiskApk;Ensure-BsrSu;Ensure-Debugfs
+            [pscustomobject]@{Apk=$script:MagiskApk;Bootstrap=$script:BsrSu;Debugfs=$script:Debugfs}
+        }
+        Assert-BsrCi ((Get-BsrFileHash $payloads.Apk) -eq 'fac319d2de262fcfff1684e13e1a5c61c486d2a773a7a8ffcfdbfe6f763a7fd4' -and
+            (Get-BsrFileHash $payloads.Bootstrap) -eq '7eb6380ee26ce0b68d9f3f23ac04f50e0dfdd49359ef17d1a4978be1795913dd') 'actual bundled APK and bootstrap survive extraction with their pinned hashes'
+        if($env:RUNNER_ARCH -eq 'X64'){
+            $tool=Invoke-BsrNative $payloads.Debugfs @('-V') 20
+            Assert-BsrCi ($tool.ExitCode -eq 0 -and $tool.Output -match 'debugfs') 'bundled debugfs and DLLs execute with active Defender'
+            $oldTemp=$env:TEMP;$oldTmp=$env:TMP
+            try{
+                $env:TEMP=$payloadSession;$env:TMP=$payloadSession
+                $arguments=@('-NoProfile','-File',(Join-Path $repo 'tests\Run-E2E.ps1'),'-Cmd',$rooter,'-Debugfs',$payloads.Debugfs)
+                $mkeCandidates=@((Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\mke2fs.exe'))
+                if($env:ANDROID_HOME){$mkeCandidates+=@(Join-Path $env:ANDROID_HOME 'platform-tools\mke2fs.exe')}
+                $mke=@($mkeCandidates | Where-Object {[IO.File]::Exists($_)} | Select-Object -First 1)
+                if($mke.Count){$arguments+=@('-Mke2fs',$mke[0])}
+                $diskTest=Invoke-BsrNative powershell.exe $arguments 180
+                [IO.File]::WriteAllText((Join-Path $evidence 'scratch-vhd.log'),$diskTest.Output)
+                Assert-BsrCi ($diskTest.ExitCode -eq 0 -and $diskTest.Output -match 'VHD carve \+ write-back is byte-identical') 'real disposable VHD writeback is intact with active Defender'
+                if($mke.Count){Assert-BsrCi ($diskTest.Output -match 'PASS=6\s+FAIL=0\s+SKIP=0') 'full disposable ext4 install and removal pass with active Defender'}
+            }finally{$env:TEMP=$oldTemp;$env:TMP=$oldTmp}
+        }else{Write-Output 'Native emulator payload execution is outside the Windows ARM Defender-only scope.'}
+    }finally{Remove-BsrRuntimeSession $payloadSession $runtime}
     $originalInput=[Console]::InputEncoding
     [Console]::InputEncoding=New-Object Text.UTF8Encoding($false)
     try{
@@ -166,6 +202,28 @@ try{
     }finally{[Console]::InputEncoding=$originalInput}
     Assert-BsrCi (-not (Test-BsrDefenderExclusion $context $rooterDirectory)) 'script exemption does not exempt its containing download directory'
     Assert-BsrCi ((Get-BsrFileHash $rooter) -ceq (Get-BsrFileHash (Join-Path $repo 'blueStackRoot.cmd'))) 'real-time-protected standalone build retains the exact distribution bytes'
+
+    $interrupted=Join-Path $rooterDirectory 'interrupted.cmd'
+    Copy-Item -LiteralPath $rooter -Destination $interrupted
+    $info.Arguments='/d /v:off /c ""'+$interrupted+'""'
+    $process=[Diagnostics.Process]::Start($info)
+    try{
+        $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
+        $covered=$false
+        for($attempt=0;$attempt -lt 30;$attempt++){
+            if(Test-BsrDefenderExclusion $context $interrupted){$covered=$true;break}
+            if($process.HasExited){break}
+            Start-Sleep -Seconds 1
+        }
+        Assert-BsrCi ($covered -and -not $process.HasExited) 'running standalone launcher establishes coverage before user input'
+        $terminated=Invoke-BsrNative taskkill.exe @('/PID',[string]$process.Id,'/T','/F') 20
+        Assert-BsrCi ($terminated.ExitCode -eq 0 -and $process.WaitForExit(10000)) 'owned test launcher process tree is forcibly interrupted'
+        Assert-BsrCi ((Test-BsrDefenderExclusion $context $interrupted) -and (Test-BsrDefenderExclusion $context $runtime)) 'requested persistent exclusions survive forced launcher termination'
+    }finally{
+        if(-not $process.HasExited){$null=Invoke-BsrNative taskkill.exe @('/PID',[string]$process.Id,'/T','/F') 20}
+        $process.Dispose()
+        $info.Arguments='/d /v:off /c ""'+$rooter+'""'
+    }
 
     # Resolve an isolated BlueStacks-shaped layout through the real launcher.
     # Its invalid disk forces a stop before patching or booting anything.

@@ -56,6 +56,9 @@ and removed unexcluded control. They then check exact-file coverage, survival of
 detection after removal of that test exception, inherited runtime coverage, preserved existing
 settings and unchanged protection state. The actual standalone launcher is exercised twice, followed
 by a BlueStacks-shaped fixture whose invalid disk must fail before any host modification.
+It also checks a forcibly terminated launcher and extracts the actual bundled components. On x64
+runners, the bundled debugfs/DLLs and disposable VHD/ext4 operations run under active protection.
+The Windows ARM job verifies Defender behavior without advertising native BlueStacks compatibility.
 
 Only disposable hosted CI can run that preparation script. It refuses local and self-hosted machines.
 Capability, engine/signature versions, individual results, standalone output and Defender events are
