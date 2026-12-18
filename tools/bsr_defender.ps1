@@ -92,8 +92,17 @@ function Get-BsrDefenderState {
     if($service.Status -ne 'Running'){throw "Microsoft Defender is $($service.Status). Retry after its service has settled."}
     try{$status=Get-MpComputerStatus -ErrorAction Stop}
     catch{throw "Cannot verify the running Defender service [$($_.FullyQualifiedErrorId)]: $($_.Exception.Message)"}
-    if(-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled){
+    # A missing CIM property is also falsey. Only trust an explicit status.
+    if($status.AMServiceEnabled -isnot [bool] -or $status.AntivirusEnabled -isnot [bool]){
+        throw 'Cannot verify the running Defender service. Get-MpComputerStatus returned incomplete status.'
+    }
+    $mode=$status.AMRunningMode
+    if(-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled -or
+       $mode -in 'Passive','Passive Mode','SxS Passive Mode'){
         return [pscustomobject]@{Active=$false;Reason="Microsoft Defender antivirus is inactive ($($status.AMRunningMode)). Other security products are not configured by this tool.";Status=$status}
+    }
+    if($mode -ne 'Normal'){
+        throw "Cannot verify the running Defender antivirus mode '$mode'. Check the active antivirus provider in Windows Security."
     }
     [pscustomobject]@{Active=$true;Reason='Microsoft Defender antivirus is active.';Status=$status}
 }
@@ -154,13 +163,16 @@ function Test-BsrDefenderExclusion($Context,[string]$Path) {
 }
 
 function Set-BsrDefenderCoverage($Context,[string[]]$Files=@(),[string]$RuntimeRoot) {
+    if(-not $Context.Active){return}
     # Validate the whole request before changing any preferences. The only
     # directory exemption is the dedicated, administrator-owned runtime folder.
     $paths=New-Object System.Collections.Generic.List[string]
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach($file in $Files){
         $path=ConvertTo-BsrExclusionPath $file
+        if(-not $seen.Add($path)){continue}
         if(-not [IO.File]::Exists($path)){throw "Required file is missing or inaccessible before Defender preparation: $path"}
-        if(-not $paths.Contains($path)){$paths.Add($path)}
+        $paths.Add($path)
     }
     if($RuntimeRoot){
         $runtime=ConvertTo-BsrExclusionPath $RuntimeRoot
@@ -169,7 +181,6 @@ function Set-BsrDefenderCoverage($Context,[string[]]$Files=@(),[string]$RuntimeR
         }
         $paths.Add($runtime)
     }
-    if(-not $Context.Active){return}
     foreach($path in $paths){
         if(Test-BsrDefenderExclusion $Context $path){$Context.Existing++;continue}
         try{
@@ -199,11 +210,12 @@ function Initialize-BsrDefenderProtection([string]$SelfPath) {
 
 function Get-BsrDefenderTargetFiles([string]$DataRoot,[string]$Install,[string]$Instance,[string]$Vhd) {
     if($Instance -cnotmatch '^[A-Za-z0-9_]+$'){throw 'Invalid instance identifier for Defender preparation.'}
-    $directory=Join-Path (Join-Path $DataRoot 'Engine') $Instance
+    $engine=[IO.Path]::GetFullPath((Join-Path $DataRoot 'Engine')).TrimEnd('\')+'\'
+    $directory=Join-Path $engine $Instance
     $bstk=Join-Path $directory ($Instance+'.bstk')
     $expected=Get-BsrRootImage $DataRoot $Instance
     if(-not (Test-SamePath $expected $Vhd)){throw 'Defender preparation found a conflicting master disk.'}
-    $dataFiles=New-Object System.Collections.Generic.List[string]
+    $dataFile=$null
     $settings=[Xml.XmlReaderSettings]::new();$settings.DtdProcessing='Prohibit';$settings.XmlResolver=$null
     $reader=[Xml.XmlReader]::Create($bstk,$settings)
     try{
@@ -212,12 +224,14 @@ function Get-BsrDefenderTargetFiles([string]$DataRoot,[string]$Install,[string]$
             $location=$reader.GetAttribute('location')
             if(-not $location -or [IO.Path]::GetFileName($location) -notmatch '^Data\.(vhdx?|vdi)$'){continue}
             $path=[IO.Path]::GetFullPath([IO.Path]::Combine($directory,$location))
-            $engine=[IO.Path]::GetFullPath((Join-Path $DataRoot 'Engine')).TrimEnd('\')+'\'
             if($path.StartsWith($engine,[StringComparison]::OrdinalIgnoreCase) -and
                -not (Test-SamePath (Split-Path -Parent $path) $directory)){throw 'The declared data disk belongs to another instance.'}
-            if(-not $dataFiles.Contains($path)){$dataFiles.Add($path)}
+            if($dataFile -and -not $dataFile.Equals($path,[StringComparison]::OrdinalIgnoreCase)){
+                throw 'Expected exactly one data disk. The instance declares conflicting data disks.'
+            }
+            $dataFile=$path
         }
     }finally{$reader.Dispose()}
-    if($dataFiles.Count -ne 1){throw 'Cannot identify exactly one data disk for Defender preparation. Open the intended instance once and retry.'}
-    @((Join-Path $Install 'HD-Player.exe'),$Vhd,$dataFiles[0])
+    if(-not $dataFile){throw 'Cannot identify exactly one data disk for Defender preparation. Open the intended instance once and retry.'}
+    @((Join-Path $Install 'HD-Player.exe'),$Vhd,$dataFile)
 }

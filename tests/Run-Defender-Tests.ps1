@@ -19,20 +19,35 @@ try{
     & {
         $script:fakeService=[pscustomobject]@{Status='Running'}
         $script:fakeStatus=[pscustomobject]@{AMServiceEnabled=$true;AntivirusEnabled=$true;RealTimeProtectionEnabled=$true;AMRunningMode='Normal'}
+        $script:waits=0
+        function Start-Sleep {$script:waits++}
         function Get-Service {$script:fakeService}
         function Get-MpComputerStatus {$script:fakeStatus}
         function Get-BsrDefenderCommand {'fixture-MpCmdRun.exe'}
         Check ((New-BsrDefenderContext).Active) 'active Defender creates a verifiable context'
         $script:fakeStatus.RealTimeProtectionEnabled=$false
         Check ((New-BsrDefenderContext).Active) 'on-demand Defender still receives coverage when real-time scanning is off'
+        foreach($mode in 'Passive','Passive Mode','SxS Passive Mode'){
+            $script:fakeStatus.AMRunningMode=$mode
+            Check (-not (New-BsrDefenderContext).Active) "$mode prevents preference changes even with both enabled flags set"
+        }
         $script:fakeStatus.AntivirusEnabled=$false;$script:fakeStatus.AMRunningMode='Passive Mode'
         Check (-not (New-BsrDefenderContext).Active) 'passive Defender is reported without claiming active coverage'
+        $script:fakeStatus=$null
+        Reject {New-BsrDefenderContext} 'Cannot verify' 'an empty provider response is not an inactive antivirus'
+        $script:fakeStatus=[pscustomobject]@{AMServiceEnabled=$true;AMRunningMode='Normal'}
+        Reject {New-BsrDefenderContext} 'Cannot verify' 'incomplete status blocks preference changes'
+        $script:fakeStatus=[pscustomobject]@{AMServiceEnabled=$true;AntivirusEnabled='False';AMRunningMode='Normal'}
+        Reject {New-BsrDefenderContext} 'Cannot verify' 'a string cannot stand in for a Boolean status'
+        $script:fakeStatus=[pscustomobject]@{AMServiceEnabled=$true;AntivirusEnabled=$true;AMRunningMode='Unknown'}
+        Reject {New-BsrDefenderContext} 'Cannot verify' 'an ambiguous running mode cannot authorize preference changes'
         $script:fakeService.Status='Stopped'
         Check (-not (New-BsrDefenderContext).Active) 'stopped Defender is reported without changing service settings'
         $script:fakeService=$null
         Check (-not (New-BsrDefenderContext).Active) 'absent Defender does not masquerade as verified protection'
         $script:fakeService=[pscustomobject]@{Status='StartPending'}
         Reject {New-BsrDefenderContext} 'settled' 'transitional service state stops before installation'
+        Check ($script:waits -eq 4) 'only transient startup failures wait, with four delays at most'
         $script:fakeService.Status='Running'
         function Get-MpComputerStatus {throw 'fixture denied status query'}
         Reject {New-BsrDefenderContext} 'Cannot verify' 'status failures on a running service fail closed'
@@ -60,8 +75,9 @@ try{
         Set-BsrDefenderCoverage $context -Files @($file)
         Check ($script:adds -eq 1 -and $context.Added -eq 1 -and $script:covered[$file]) 'missing file coverage is added and verified'
         Check ($script:covered[$unrelated]) 'existing unrelated coverage remains untouched'
+        $before=$script:checks
         Set-BsrDefenderCoverage $context -Files @($file,$file.ToUpperInvariant())
-        Check ($script:adds -eq 1) 'repeated and differently cased requests add no duplicate exclusions'
+        Check ($script:adds -eq 1 -and $script:checks-$before -eq 1 -and $context.Existing -eq 1) 'recheck a path once per request regardless of case'
         $script:covered.Clear();$script:mode='Ignored';$before=$script:checks
         Reject {Set-BsrDefenderCoverage $context -Files @($file)} 'did not apply' 'a silently ignored addition cannot report success'
         Check (($script:checks-$before) -eq 6) 'ineffective coverage has bounded verification retries'
@@ -73,14 +89,16 @@ try{
         $script:mode='Delayed'
         Set-BsrDefenderCoverage $context -Files @($file)
         Check ($script:covered[$file] -and $context.Added -eq 2) 'a delayed Defender update is confirmed before proceeding'
-        $before=$script:adds
+        $script:covered.Clear();$before=$script:adds;$checksBefore=$script:checks
         Reject {Set-BsrDefenderCoverage $context -Files @($file,(Join-Path $work 'missing.cmd'))} 'missing' 'validate every file before adding any coverage'
-        Check ($script:adds -eq $before) 'a failed input precondition leaves preferences unchanged'
+        Check ($script:adds -eq $before -and $script:checks -eq $checksBefore) 'invalid input stops before checking or changing the first path'
         Reject {Set-BsrDefenderCoverage $context -Files @($work)} 'missing' 'a general directory cannot enter through the file list'
         Reject {Set-BsrDefenderCoverage $context -RuntimeRoot $work} 'dedicated' 'an arbitrary directory cannot replace the dedicated runtime root'
         $context.Active=$false;$before=$script:checks
-        Set-BsrDefenderCoverage $context -Files @($file)
-        Check ($script:checks -eq $before) 'inactive Defender does not execute preference or verification commands'
+        $literal=Join-Path $work '100% literal.cmd'
+        [IO.File]::WriteAllText($literal,'fixture')
+        Set-BsrDefenderCoverage $context -Files @($literal)
+        Check ($script:checks -eq $before) 'inactive Defender skips exclusion-specific validation and commands'
     }
     & {
         $context=[pscustomobject]@{Command='fixture'};$script:transientCalls=0
@@ -105,6 +123,11 @@ try{
     [IO.File]::WriteAllText($bstk,'<VirtualBox><HardDisk location="../Pie64/Root.vhd"/><HardDisk location="Data.vhdx"/></VirtualBox>')
     $targets=@(Get-BsrDefenderTargetFiles $data $install 'Pie64_2' $vhd)
     Check ($targets.Count -eq 3 -and $targets -contains $vhd -and $targets -contains $dataDisk) 'target coverage includes only the player, actual shared master and selected data disk'
+    [IO.File]::WriteAllText($bstk,'<VirtualBox><HardDisk location="Data.vhdx"/><Disk location="./DATA.VHDX"/></VirtualBox>')
+    $targets=@(Get-BsrDefenderTargetFiles $data $install 'Pie64_2' $vhd)
+    Check ($targets.Count -eq 3 -and $targets -contains $dataDisk) 'equivalent data disk declarations identify a single Windows path'
+    [IO.File]::WriteAllText($bstk,'<VirtualBox><HardDisk location="Data.vhdx"/><Disk location="Data.vdi"/></VirtualBox>')
+    Reject {Get-BsrDefenderTargetFiles $data $install 'Pie64_2' $vhd} 'exactly one' 'distinct data mappings remain ambiguous'
     [IO.File]::WriteAllText($bstk,'<VirtualBox><HardDisk location="../Pie64/Root.vhd"/><HardDisk location="../Pie64/Data.vhdx"/></VirtualBox>')
     Reject {Get-BsrDefenderTargetFiles $data $install 'Pie64_2' $vhd} 'another instance' 'peer data disks are never silently excluded'
     [IO.File]::WriteAllText($bstk,'<VirtualBox><HardDisk location="../Pie64/Root.vhd"/></VirtualBox>')
@@ -128,7 +151,41 @@ try{
             $script:defenderProtection=[pscustomobject]@{Context=[pscustomobject]@{Active=$true};RuntimeRoot=$work}
             Reject {Initialize-LauncherScripts} 'coverage refused' 'launcher refuses extraction before unverified protection'
             Check (-not $script:extractionStarted) 'no runtime session or payload starts after coverage refusal'
+            function Resolve-LauncherPaths { @{BSR_INSTANCE='Pie64_2'} }
+            function Get-BsrDefenderTargetFiles {throw 'unexpected target processing before the operation lock'}
+            function Say {throw 'ready to dispatch'}
+            Reject {Invoke-LauncherAction 'Pie64' -Undo} 'ready to dispatch' 'launcher leaves target preferences to the locked operation'
         }finally{$env:BSR_SELF=$savedSelf}
+    }
+    & {
+        . (Join-Path $repo 'tools\bsr_magisk.ps1')
+        $events=New-Object System.Collections.Generic.List[string]
+        function Initialize-BsrDefenderProtection {
+            [pscustomobject]@{Context=[pscustomobject]@{Active=$true};RuntimeRoot=$work}
+        }
+        function Get-BsrDefenderTargetFiles { 'player','master','data' }
+        function Set-BsrDefenderCoverage($Context,[string[]]$Files,$RuntimeRoot){
+            if($RuntimeRoot){
+                if($RuntimeRoot -ne $work -or $Files.Count -ne 4){throw 'wrong stage targets'}
+                $events.Add('recheck')
+                if($refuse){throw 'fixture policy changed'}
+            }else{$events.Add(($Files -join '+'))}
+        }
+        function Do-Prep {$events.Add('prep')}
+        function Do-Data {$events.Add('data')}
+        function Do-Clean {$events.Add('clean')}
+        function Do-Finalize {$events.Add('finalize')}
+        function Do-Verify {$events.Add('verify')}
+        $MagiskApk='external.apk';$Action='Undo'
+        Initialize-BsrActionProtection
+        Check (($events -join ',') -eq 'player+master+data') 'undo never adds an unused external APK'
+        $events.Clear();$Action='Auto';$refuse=$false
+        Initialize-BsrActionProtection
+        Invoke-BsrAuto
+        Check (($events -join ',') -eq 'player+master+data+external.apk,prep,recheck,data,recheck,clean,recheck,finalize,verify') 'one initial target check precedes Prep and later changes have fresh checks'
+        $events.Clear();$refuse=$true
+        Reject {Invoke-BsrAuto} 'fixture policy changed' 'a policy failure between stages stops Auto'
+        Check (($events -join ',') -eq 'prep,recheck') 'no later stage runs after the failed check'
     }
     $source=[IO.File]::ReadAllText((Join-Path $repo 'tools\bsr_defender.ps1'))
     Check ($source -notmatch '\b(?:Set|Remove)-MpPreference\b|DisableRealtimeMonitoring|DisableBehaviorMonitoring|Set-Service|Stop-Service') 'production helper changes only path exclusions and leaves protection enabled'

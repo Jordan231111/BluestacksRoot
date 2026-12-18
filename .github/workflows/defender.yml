@@ -31,11 +31,13 @@ jobs:
         os: [windows-2022, windows-2025, windows-11-arm]
     steps:
       - uses: actions/checkout@v5
+      - name: Verify standalone scripts and payload integrity
+        shell: powershell
+        run: powershell -NoProfile -File tests/Check-Embedded-Sync.ps1
       - name: Defender failure and policy simulations
         shell: powershell
         run: powershell -NoProfile -File tests/Run-Defender-Tests.ps1
       - name: Defender integration
-        if: ${{ !cancelled() }}
         shell: powershell
         run: ./tests/Run-Defender-CI.ps1 -HostedRunner
       - name: Retain Defender evidence

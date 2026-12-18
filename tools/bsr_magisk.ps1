@@ -82,6 +82,17 @@ if ($SelfCmd) {
 $script:DefenderProtection=$null
 $script:DefenderTargets=@()
 
+function Initialize-BsrActionProtection {
+    $protectionSource=if($SelfCmd){$SelfCmd}else{$Self}
+    $script:DefenderProtection=Initialize-BsrDefenderProtection $protectionSource
+    if(-not $script:DefenderProtection.Context.Active){return}
+    $script:DefenderTargets=@(Get-BsrDefenderTargetFiles $DataRoot $Install $Instance $Vhd)
+    if($MagiskApk -and $Action -in 'Auto','Prep','Data'){$script:DefenderTargets+=@($MagiskApk)}
+    # The initializer just verified the runtime. Check the full target list
+    # once before the first stage, including any APK that stage will use.
+    Set-BsrDefenderCoverage $script:DefenderProtection.Context -Files $script:DefenderTargets
+}
+
 function Confirm-BsrActionProtection {
     if($script:DefenderProtection){
         Set-BsrDefenderCoverage $script:DefenderProtection.Context -Files $script:DefenderTargets -RuntimeRoot $script:DefenderProtection.RuntimeRoot
@@ -797,7 +808,6 @@ function Boot-And-Wait([int]$timeoutSec=300){
 #  ACTIONS
 # ====================================================================
 function Do-Prep {
-    Confirm-BsrActionProtection
     Assert-BlueStacksHostTools
     $payload='Magisk APK'
     try {
@@ -906,7 +916,6 @@ function Do-Prep {
 }
 
 function Do-Data([switch]$Prepared) {
-    Confirm-BsrActionProtection
     Ensure-MagiskApk
     Say '==== DATA (online, bootstrap su) ====' Cyan
     $stage = Join-Path $script:WorkDir 'databin'
@@ -971,7 +980,6 @@ echo BSR_DATA_OK
 }
 
 function Do-Clean {
-    Confirm-BsrActionProtection
     Ensure-Debugfs
     Say '==== CLEAN (offline: erase bootstrap su, restore stock bindmount) ====' Cyan
     Stop-BlueStacksForOfflineEdit
@@ -1001,7 +1009,6 @@ function Do-Clean {
 }
 
 function Do-Finalize {
-    Confirm-BsrActionProtection
     Say '==== FINALIZE (emulator root OFF + shareable master) ====' Cyan
     Set-ConfKeys ([ordered]@{ "bst.instance.$Instance.enable_root_access"='0'; 'bst.feature.rooting'='0' })
     # Ensure the shared master Root.vhd + fastboot.vdi are Readonly so MULTIPLE instances can attach
@@ -1113,7 +1120,6 @@ echo SWEEPDONE
 }
 
 function Do-Undo {
-    Confirm-BsrActionProtection
     Assert-BlueStacksHostTools
     if($Full){
         foreach($backup in @("$Vhd.bsrbak",(Join-Path $Install 'HD-Player.exe.bak'))){
@@ -1172,10 +1178,13 @@ function Invoke-BsrAuto {
     try {
         Do-Prep
         $stage='Data'
+        Confirm-BsrActionProtection
         Do-Data -Prepared
         $stage='Clean'
+        Confirm-BsrActionProtection
         Do-Clean
         $stage='Finalize'
+        Confirm-BsrActionProtection
         Do-Finalize
         $stage='Verify'
         Do-Verify
@@ -1199,13 +1208,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     $operationLock = $null
     try {
         $operationLock = Enter-BsrOperationLock
-        $protectionSource=if($SelfCmd){$SelfCmd}else{$Self}
-        $script:DefenderProtection=Initialize-BsrDefenderProtection $protectionSource
-        if($script:DefenderProtection.Context.Active){
-            $script:DefenderTargets=@(Get-BsrDefenderTargetFiles $DataRoot $Install $Instance $Vhd)
-            if($MagiskApk){$script:DefenderTargets+=@($MagiskApk)}
-        }
-        Confirm-BsrActionProtection
+        Initialize-BsrActionProtection
         $script:WorkDir=New-BsrRuntimeSession $script:DefenderProtection.RuntimeRoot 'session'
         switch($Action){
             'Prep'     { Do-Prep }

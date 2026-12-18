@@ -37715,6 +37715,17 @@ if ($SelfCmd) {
 $script:DefenderProtection=$null
 $script:DefenderTargets=@()
 
+function Initialize-BsrActionProtection {
+    $protectionSource=if($SelfCmd){$SelfCmd}else{$Self}
+    $script:DefenderProtection=Initialize-BsrDefenderProtection $protectionSource
+    if(-not $script:DefenderProtection.Context.Active){return}
+    $script:DefenderTargets=@(Get-BsrDefenderTargetFiles $DataRoot $Install $Instance $Vhd)
+    if($MagiskApk -and $Action -in 'Auto','Prep','Data'){$script:DefenderTargets+=@($MagiskApk)}
+    # The initializer just verified the runtime. Check the full target list
+    # once before the first stage, including any APK that stage will use.
+    Set-BsrDefenderCoverage $script:DefenderProtection.Context -Files $script:DefenderTargets
+}
+
 function Confirm-BsrActionProtection {
     if($script:DefenderProtection){
         Set-BsrDefenderCoverage $script:DefenderProtection.Context -Files $script:DefenderTargets -RuntimeRoot $script:DefenderProtection.RuntimeRoot
@@ -38430,7 +38441,6 @@ function Boot-And-Wait([int]$timeoutSec=300){
 #  ACTIONS
 # ====================================================================
 function Do-Prep {
-    Confirm-BsrActionProtection
     Assert-BlueStacksHostTools
     $payload='Magisk APK'
     try {
@@ -38539,7 +38549,6 @@ function Do-Prep {
 }
 
 function Do-Data([switch]$Prepared) {
-    Confirm-BsrActionProtection
     Ensure-MagiskApk
     Say '==== DATA (online, bootstrap su) ====' Cyan
     $stage = Join-Path $script:WorkDir 'databin'
@@ -38604,7 +38613,6 @@ echo BSR_DATA_OK
 }
 
 function Do-Clean {
-    Confirm-BsrActionProtection
     Ensure-Debugfs
     Say '==== CLEAN (offline: erase bootstrap su, restore stock bindmount) ====' Cyan
     Stop-BlueStacksForOfflineEdit
@@ -38634,7 +38642,6 @@ function Do-Clean {
 }
 
 function Do-Finalize {
-    Confirm-BsrActionProtection
     Say '==== FINALIZE (emulator root OFF + shareable master) ====' Cyan
     Set-ConfKeys ([ordered]@{ "bst.instance.$Instance.enable_root_access"='0'; 'bst.feature.rooting'='0' })
     # Ensure the shared master Root.vhd + fastboot.vdi are Readonly so MULTIPLE instances can attach
@@ -38746,7 +38753,6 @@ echo SWEEPDONE
 }
 
 function Do-Undo {
-    Confirm-BsrActionProtection
     Assert-BlueStacksHostTools
     if($Full){
         foreach($backup in @("$Vhd.bsrbak",(Join-Path $Install 'HD-Player.exe.bak'))){
@@ -38805,10 +38811,13 @@ function Invoke-BsrAuto {
     try {
         Do-Prep
         $stage='Data'
+        Confirm-BsrActionProtection
         Do-Data -Prepared
         $stage='Clean'
+        Confirm-BsrActionProtection
         Do-Clean
         $stage='Finalize'
+        Confirm-BsrActionProtection
         Do-Finalize
         $stage='Verify'
         Do-Verify
@@ -38832,13 +38841,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     $operationLock = $null
     try {
         $operationLock = Enter-BsrOperationLock
-        $protectionSource=if($SelfCmd){$SelfCmd}else{$Self}
-        $script:DefenderProtection=Initialize-BsrDefenderProtection $protectionSource
-        if($script:DefenderProtection.Context.Active){
-            $script:DefenderTargets=@(Get-BsrDefenderTargetFiles $DataRoot $Install $Instance $Vhd)
-            if($MagiskApk){$script:DefenderTargets+=@($MagiskApk)}
-        }
-        Confirm-BsrActionProtection
+        Initialize-BsrActionProtection
         $script:WorkDir=New-BsrRuntimeSession $script:DefenderProtection.RuntimeRoot 'session'
         switch($Action){
             'Prep'     { Do-Prep }
@@ -44026,8 +44029,8 @@ function Initialize-LauncherScripts {
     }else{
         # Dot-sourced developer fixtures perform no protection changes.
         $script:scriptsDir = Join-Path ([IO.Path]::GetTempPath()) ('bsr_launcher_' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($script:scriptsDir)
     }
-    [void][IO.Directory]::CreateDirectory($script:scriptsDir)
     foreach ($name in @('ENGINE','MAGISK')) {
         $code = Get-LauncherBlock $name
         $tokens=$null; $parseErrors=$null
@@ -44103,6 +44106,10 @@ function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
     if (-not $compact) { Write-Host '' }
     Row '>> blueStackRoot <<' '' Cyan
     if (-not $compact) { Row ('Made with '+[char]0x2665+' by Nyxane') '' DarkGray }
+    if ($script:defenderProtection) {
+        if ($script:defenderProtection.Context.Active) { Row 'Defender exclusions stay in place' '' Yellow }
+        else { Row 'Defender exclusions skipped' '' Yellow }
+    }
     Rule
     if (-not $compact -or $Height -ge 20) {
         Row ('DataDir : '+(Cut $script:dataDir))
@@ -44136,10 +44143,8 @@ function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
 
 function Invoke-LauncherAction([string]$Base, [switch]$Undo, [switch]$Full) {
     $paths = Resolve-LauncherPaths $Base
-    if($script:defenderProtection -and $script:defenderProtection.Context.Active){
-        $targets=Get-BsrDefenderTargetFiles $paths.BSR_DATADIR $paths.BSR_INSTALL $paths.BSR_INSTANCE $paths.BSR_VHD
-        Set-BsrDefenderCoverage $script:defenderProtection.Context -Files $targets
-    }
+    # Only the orchestrator can prepare target preferences, after taking the
+    # operation lock and validating the selected installation.
     $action = if ($Undo) { 'Undo' } else { 'Auto' }
     $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$script:magiskPath,'-Action',$action,
         '-SelfCmd',$selfPath,'-Engine',$script:enginePath,'-Instance',$paths['BSR_INSTANCE'],
@@ -44324,8 +44329,17 @@ function Get-BsrDefenderState {
     if($service.Status -ne 'Running'){throw "Microsoft Defender is $($service.Status). Retry after its service has settled."}
     try{$status=Get-MpComputerStatus -ErrorAction Stop}
     catch{throw "Cannot verify the running Defender service [$($_.FullyQualifiedErrorId)]: $($_.Exception.Message)"}
-    if(-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled){
+    # A missing CIM property is also falsey. Only trust an explicit status.
+    if($status.AMServiceEnabled -isnot [bool] -or $status.AntivirusEnabled -isnot [bool]){
+        throw 'Cannot verify the running Defender service. Get-MpComputerStatus returned incomplete status.'
+    }
+    $mode=$status.AMRunningMode
+    if(-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled -or
+       $mode -in 'Passive','Passive Mode','SxS Passive Mode'){
         return [pscustomobject]@{Active=$false;Reason="Microsoft Defender antivirus is inactive ($($status.AMRunningMode)). Other security products are not configured by this tool.";Status=$status}
+    }
+    if($mode -ne 'Normal'){
+        throw "Cannot verify the running Defender antivirus mode '$mode'. Check the active antivirus provider in Windows Security."
     }
     [pscustomobject]@{Active=$true;Reason='Microsoft Defender antivirus is active.';Status=$status}
 }
@@ -44386,13 +44400,16 @@ function Test-BsrDefenderExclusion($Context,[string]$Path) {
 }
 
 function Set-BsrDefenderCoverage($Context,[string[]]$Files=@(),[string]$RuntimeRoot) {
+    if(-not $Context.Active){return}
     # Validate the whole request before changing any preferences. The only
     # directory exemption is the dedicated, administrator-owned runtime folder.
     $paths=New-Object System.Collections.Generic.List[string]
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach($file in $Files){
         $path=ConvertTo-BsrExclusionPath $file
+        if(-not $seen.Add($path)){continue}
         if(-not [IO.File]::Exists($path)){throw "Required file is missing or inaccessible before Defender preparation: $path"}
-        if(-not $paths.Contains($path)){$paths.Add($path)}
+        $paths.Add($path)
     }
     if($RuntimeRoot){
         $runtime=ConvertTo-BsrExclusionPath $RuntimeRoot
@@ -44401,7 +44418,6 @@ function Set-BsrDefenderCoverage($Context,[string[]]$Files=@(),[string]$RuntimeR
         }
         $paths.Add($runtime)
     }
-    if(-not $Context.Active){return}
     foreach($path in $paths){
         if(Test-BsrDefenderExclusion $Context $path){$Context.Existing++;continue}
         try{
@@ -44431,11 +44447,12 @@ function Initialize-BsrDefenderProtection([string]$SelfPath) {
 
 function Get-BsrDefenderTargetFiles([string]$DataRoot,[string]$Install,[string]$Instance,[string]$Vhd) {
     if($Instance -cnotmatch '^[A-Za-z0-9_]+$'){throw 'Invalid instance identifier for Defender preparation.'}
-    $directory=Join-Path (Join-Path $DataRoot 'Engine') $Instance
+    $engine=[IO.Path]::GetFullPath((Join-Path $DataRoot 'Engine')).TrimEnd('\')+'\'
+    $directory=Join-Path $engine $Instance
     $bstk=Join-Path $directory ($Instance+'.bstk')
     $expected=Get-BsrRootImage $DataRoot $Instance
     if(-not (Test-SamePath $expected $Vhd)){throw 'Defender preparation found a conflicting master disk.'}
-    $dataFiles=New-Object System.Collections.Generic.List[string]
+    $dataFile=$null
     $settings=[Xml.XmlReaderSettings]::new();$settings.DtdProcessing='Prohibit';$settings.XmlResolver=$null
     $reader=[Xml.XmlReader]::Create($bstk,$settings)
     try{
@@ -44444,13 +44461,15 @@ function Get-BsrDefenderTargetFiles([string]$DataRoot,[string]$Install,[string]$
             $location=$reader.GetAttribute('location')
             if(-not $location -or [IO.Path]::GetFileName($location) -notmatch '^Data\.(vhdx?|vdi)$'){continue}
             $path=[IO.Path]::GetFullPath([IO.Path]::Combine($directory,$location))
-            $engine=[IO.Path]::GetFullPath((Join-Path $DataRoot 'Engine')).TrimEnd('\')+'\'
             if($path.StartsWith($engine,[StringComparison]::OrdinalIgnoreCase) -and
                -not (Test-SamePath (Split-Path -Parent $path) $directory)){throw 'The declared data disk belongs to another instance.'}
-            if(-not $dataFiles.Contains($path)){$dataFiles.Add($path)}
+            if($dataFile -and -not $dataFile.Equals($path,[StringComparison]::OrdinalIgnoreCase)){
+                throw 'Expected exactly one data disk. The instance declares conflicting data disks.'
+            }
+            $dataFile=$path
         }
     }finally{$reader.Dispose()}
-    if($dataFiles.Count -ne 1){throw 'Cannot identify exactly one data disk for Defender preparation. Open the intended instance once and retry.'}
-    @((Join-Path $Install 'HD-Player.exe'),$Vhd,$dataFiles[0])
+    if(-not $dataFile){throw 'Cannot identify exactly one data disk for Defender preparation. Open the intended instance once and retry.'}
+    @((Join-Path $Install 'HD-Player.exe'),$Vhd,$dataFile)
 }
 __BSR_DEFENDER_END__

@@ -42,6 +42,11 @@ function Get-BsrCiDetection([string]$Path){
         @($_.Resources | Where-Object {$_ -match [regex]::Escape($Path)}).Count -gt 0
     })
 }
+function Get-BsrCiUnrelatedPreferences {
+    Get-MpPreference -ErrorAction Stop |
+        Select-Object ExclusionProcess,ExclusionExtension,DisableRealtimeMonitoring,DisableBehaviorMonitoring,DisableIOAVProtection,DisableScriptScanning,DisableLocalAdminMerge |
+        ConvertTo-Json -Depth 4 -Compress
+}
 $testRoot=Join-Path $env:SystemDrive ('bsr_defender_ci_'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($testRoot)
 try{
@@ -49,29 +54,24 @@ try{
     # those test-host defaults and enable protection before claiming coverage.
     # These calls are unreachable outside an explicitly opted-in hosted job.
     Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false -ErrorAction Stop
-    foreach($entry in @((Get-MpPreference).ExclusionPath | Where-Object {$_})){
+    foreach($entry in @($capability.Preferences.ExclusionPath | Where-Object {$_ -in 'C:\','D:\'})){
         Remove-MpPreference -ExclusionPath $entry -ErrorAction Stop
-    }
-    foreach($entry in @((Get-MpPreference).ExclusionExtension | Where-Object {$_})){
-        Remove-MpPreference -ExclusionExtension $entry -ErrorAction Stop
-    }
-    foreach($entry in @((Get-MpPreference).ExclusionProcess | Where-Object {$_})){
-        Remove-MpPreference -ExclusionProcess $entry -ErrorAction Stop
     }
     try{Update-MpSignature -ErrorAction Stop}catch{Write-Warning "Signature update unavailable: $($_.Exception.Message)"}
     # Definition/platform updates can restart the service and CIM provider.
     # Require both status and the verification endpoint to settle afterward.
+    $probe=Join-Path $testRoot 'readiness.txt'
+    [IO.File]::WriteAllText($probe,'readiness probe')
     $ready=$false;$lastReadinessError=''
     for($attempt=0;$attempt -lt 60;$attempt++){
         try{
             $active=Get-MpComputerStatus -ErrorAction Stop
-            $context=New-BsrDefenderContext
-            if($active.AntivirusEnabled -and $active.RealTimeProtectionEnabled -and $context.Active){
-                $probe=Join-Path $testRoot 'readiness.txt'
-                [IO.File]::WriteAllText($probe,'readiness probe')
-                if(-not (Test-BsrDefenderExclusion $context $probe)){$ready=$true;break}
-                $lastReadinessError='The removed runner-wide exclusions have not yet stopped applying.'
-            }
+            if($active.AntivirusEnabled -and $active.RealTimeProtectionEnabled){
+                $context=New-BsrDefenderContext
+                if(-not $context.Active){$lastReadinessError=$context.Reason}
+                elseif(-not (Test-BsrDefenderExclusion $context $probe)){$ready=$true;break}
+                else{$lastReadinessError='The readiness probe still has inherited exclusion coverage.'}
+            }else{$lastReadinessError='Antivirus or real-time scanning is still inactive.'}
         }catch{$lastReadinessError=$_.Exception.Message}
         Start-Sleep -Seconds 2
     }
@@ -79,7 +79,6 @@ try{
     $active | Select-Object AMProductVersion,AMEngineVersion,AntivirusSignatureVersion,AntivirusSignatureLastUpdated,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,IsTamperProtected |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'active-status.json') -Encoding UTF8
     Assert-BsrCi ($active.AntivirusEnabled -and $active.RealTimeProtectionEnabled) 'real Defender antivirus and real-time scanning are active'
-    $context=New-BsrDefenderContext
     Assert-BsrCi $context.Active 'production detector recognizes the real active backend'
     $control=Join-Path $testRoot 'outside-control.txt'
     [IO.File]::WriteAllText($control,'ordinary baseline')
@@ -99,6 +98,7 @@ try{
     [IO.File]::WriteAllText($sentinel,'existing setting')
     Add-MpPreference -ExclusionPath $sentinel -ErrorAction Stop
     $beforeProtection=Get-MpComputerStatus
+    $beforePreferences=Get-BsrCiUnrelatedPreferences
     Set-BsrDefenderCoverage $context -Files @($protectedFile)
     Assert-BsrCi (Test-BsrDefenderExclusion $context $protectedFile) 'production addition creates effective exact-file coverage'
     $beforeCount=@((Get-MpPreference).ExclusionPath).Count
@@ -136,8 +136,6 @@ try{
     Assert-BsrCi ($acl.AreAccessRulesProtected -and @($allow | Where-Object {$_.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544')}).Count -eq 0) 'persistent runtime directory allows only administrators and SYSTEM'
     Remove-BsrRuntimeSession $session $runtime
     Assert-BsrCi (-not [IO.Directory]::Exists($session) -and (Test-BsrDefenderExclusion $context $runtime)) 'session files are cleaned while requested exclusion remains'
-    $afterProtection=Get-MpComputerStatus
-    Assert-BsrCi ($afterProtection.RealTimeProtectionEnabled -and $afterProtection.AntivirusEnabled -and $afterProtection.IsTamperProtected -eq $beforeProtection.IsTamperProtected) 'production preparation preserves real-time and tamper-protection state'
 
     # Start the exact standalone distribution. Input is explicitly BOM-free.
     $rooterDirectory=Join-Path $testRoot ("Standalone [1] & O'Brien ! "+[char]0xe9)
@@ -195,7 +193,7 @@ try{
                 if(-not $process.WaitForExit(120000)){$process.Kill();throw 'Standalone Defender preparation timed out.'}
                 $output=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
                 [IO.File]::WriteAllText((Join-Path $evidence ('standalone-'+$run+'.log')),$output)
-                Assert-BsrCi ($process.ExitCode -eq 0 -and $output -match 'Defender coverage verified') "standalone run $run verifies protection before showing its menu"
+                Assert-BsrCi ($process.ExitCode -eq 0 -and $output -match '(?s)Defender coverage verified.*Defender exclusions stay in place.*Android 13') "standalone run $run verifies protection before showing its menu"
             }finally{$process.Dispose()}
             Assert-BsrCi (Test-BsrDefenderExclusion $context $rooter) "standalone run $run retains its exact script exclusion after exit"
             $count=@((Get-MpPreference).ExclusionPath).Count
@@ -264,6 +262,10 @@ try{
     foreach($path in $beforeFiles.Keys){if((Get-BsrFileHash $path) -cne $beforeFiles[$path]){$unchanged=$false}}
     Assert-BsrCi $unchanged 'failed preflight leaves the player, disks and configuration byte-identical'
     Assert-BsrCi (@(Get-ChildItem -LiteralPath $runtime -Directory | Where-Object Name -match '^(launcher|session)_').Count -eq 0) 'real launcher and orchestrator clean their private session files after failure'
+    $afterProtection=Get-MpComputerStatus
+    Assert-BsrCi ($afterProtection.RealTimeProtectionEnabled -and $afterProtection.AntivirusEnabled -and $afterProtection.IsTamperProtected -eq $beforeProtection.IsTamperProtected) 'production preparation and standalone runs preserve real-time and tamper-protection state'
+    Assert-BsrCi ((Get-BsrCiUnrelatedPreferences) -ceq $beforePreferences) 'process and extension exclusions, scanning preferences and local merge policy remain unchanged'
+    Assert-BsrCi (Test-BsrDefenderExclusion $context $sentinel) 'pre-existing user exclusion survives all standalone runs'
     Write-Output "Defender integration complete: $($results.Count) checks passed."
 }catch{
     $_ | Out-String | Set-Content -LiteralPath (Join-Path $evidence 'failure.txt') -Encoding UTF8

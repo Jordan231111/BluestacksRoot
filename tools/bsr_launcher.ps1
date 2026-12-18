@@ -49,8 +49,8 @@ function Initialize-LauncherScripts {
     }else{
         # Dot-sourced developer fixtures perform no protection changes.
         $script:scriptsDir = Join-Path ([IO.Path]::GetTempPath()) ('bsr_launcher_' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($script:scriptsDir)
     }
-    [void][IO.Directory]::CreateDirectory($script:scriptsDir)
     foreach ($name in @('ENGINE','MAGISK')) {
         $code = Get-LauncherBlock $name
         $tokens=$null; $parseErrors=$null
@@ -126,6 +126,10 @@ function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
     if (-not $compact) { Write-Host '' }
     Row '>> blueStackRoot <<' '' Cyan
     if (-not $compact) { Row ('Made with '+[char]0x2665+' by Nyxane') '' DarkGray }
+    if ($script:defenderProtection) {
+        if ($script:defenderProtection.Context.Active) { Row 'Defender exclusions stay in place' '' Yellow }
+        else { Row 'Defender exclusions skipped' '' Yellow }
+    }
     Rule
     if (-not $compact -or $Height -ge 20) {
         Row ('DataDir : '+(Cut $script:dataDir))
@@ -159,10 +163,8 @@ function Show-LauncherMenu([int]$Width=0, [int]$Height=0) {
 
 function Invoke-LauncherAction([string]$Base, [switch]$Undo, [switch]$Full) {
     $paths = Resolve-LauncherPaths $Base
-    if($script:defenderProtection -and $script:defenderProtection.Context.Active){
-        $targets=Get-BsrDefenderTargetFiles $paths.BSR_DATADIR $paths.BSR_INSTALL $paths.BSR_INSTANCE $paths.BSR_VHD
-        Set-BsrDefenderCoverage $script:defenderProtection.Context -Files $targets
-    }
+    # Only the orchestrator can prepare target preferences, after taking the
+    # operation lock and validating the selected installation.
     $action = if ($Undo) { 'Undo' } else { 'Auto' }
     $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$script:magiskPath,'-Action',$action,
         '-SelfCmd',$selfPath,'-Engine',$script:enginePath,'-Instance',$paths['BSR_INSTANCE'],
